@@ -41,6 +41,11 @@ import { analyzeChapter } from '../lib/gate-core.mjs'
 import { auditMarkdown, auditProject, stripFrontmatter } from '../lib/audit-core.mjs'
 import { checkFormat } from '../lib/format-core.mjs'
 import { checkSetup, setupText } from '../lib/setup-core.mjs'
+// 【OPTIMIZE】合规：check 并入硬禁词命中（定稿门禁的代码检查点之一）。
+import { complianceScan } from '../lib/compliance-core.mjs'
+// 【OPTIMIZE】功能：台账防污染（check 并入）与上下文压缩（brief / handoff 控长）。
+import { ledgerGuardProblems } from '../lib/ledger-check.mjs'
+import { compressText, compressWritingCard } from '../lib/context-compress.mjs'
 // 解析层与面板共用（lib/novel-parse.mjs）；parseFlatYamlArray 沿用旧名
 // parseSimpleYaml，保持本文件其余代码原样不动。STATUSES / splitParagraphs
 // 也改从 lib 取——状态机与分段逻辑只留 lib 一份，bin 不再各养一副拷贝。
@@ -583,6 +588,12 @@ function cmdBrief(args) {
   const root = path.resolve(chapterArg === null ? 'novel' : dirArg)
   const brief = buildBrief(root, chapterArg ?? dirArg)
   if (!brief.ok) fail(brief.reason)
+  // 【OPTIMIZE】功能：上下文压缩——写作卡超长按节压缩（章纲/前章结尾/角色卡/活跃伏笔各有
+  // 预算，被压的节首行标注「原 N 字，压缩为 M 字」），防长篇连载把写手上下文撑爆；
+  // 未超长原样输出；XIAOYU_COMPRESS=0 关闭。
+  if (process.env.XIAOYU_COMPRESS !== '0') {
+    try { brief.text = compressWritingCard(brief.text) } catch { /* 压缩失败用原文 */ }
+  }
   for (const warning of brief.warnings) console.error(`提醒：${warning}`)
   if (outArg !== null) {
     const outPath = path.resolve(outArg)
@@ -871,6 +882,21 @@ function cmdCheck(targetArg) {
     seen.add(key)
     result.problems.push(p)
   }
+  // 【OPTIMIZE】合规：硬禁词（reject 级，平台发布必拦）命中按 error 并入体检——预设里「置 accepted 前跑 check」的代码检查点之一；risk/notice 级不进 check（面板合规页单独看），免得体检被提示级刷屏。
+  try {
+    for (const c of complianceScan(root).chapters) {
+      const words = [...new Set(c.hits.filter((h) => h.level === 'error').map((h) => h.word))]
+      if (words.length === 0) continue
+      result.problems.push({ level: 'error', file: 'chapters/' + c.file, message: '合规硬禁词命中 ' + words.slice(0, 5).join('、') + '（删改后才能定稿，详见合规体检）' })
+    }
+  } catch { /* 合规扫描失败不影响体检主体 */ }
+  // 【OPTIMIZE】功能：台账防污染并入体检（与面板 check 同源）——幻觉类（引用不存在的章/未来章、
+  // 关系指向没有卡的角色、重复 id）报 error，格式类报 warn；预设里「置 accepted 前跑 check」的代码检查点。
+  try {
+    const lib = loadYamlLib(resolveDshHome())
+    const yamlParse = lib !== null && typeof lib.parse === 'function' ? (t) => lib.parse(t) : null
+    for (const p of ledgerGuardProblems(root, { yamlParse })) result.problems.push(p)
+  } catch { /* 账本校验失败不影响体检主体 */ }
   result.summary.problems = result.problems.reduce((acc, p) => { acc[p.level] = (acc[p.level] || 0) + 1; return acc }, { error: 0, warn: 0 })
   result.ok = result.problems.every((p) => p.level !== 'error')
   console.log(`静态体检：${root}（只查文件规范，不调模型）`)
@@ -1051,7 +1077,7 @@ const HELP_TEXT = `小鱼（xiaoyu）—— 网文创作项目 CLI
   xiaoyu-novel wc [dir] <chapter> [--json]
                          一章轻量自检：去空白字数/CJK/感叹号/引号配对/禁项/长句/人味指数与硬伤（写手交稿前用，只读）
   xiaoyu-novel ledger [dir]  五本账对账单：本章应落盘（出场/伏笔/时间线/记忆）+ 全局缺口
-  xiaoyu-novel check [dir]    静态体检（不调模型）：frontmatter 完整性、枚举值、章号卷号一致、伏笔章号引用、伏笔超期、章纲钩子、时间线年份、关系卡引用、AI 味统计、phase 阶段就绪判据
+  xiaoyu-novel check [dir]    静态体检（不调模型）：frontmatter 完整性、枚举值、章号卷号一致、伏笔章号引用、伏笔超期、章纲钩子、时间线年份、关系卡引用、AI 味统计、phase 阶段就绪判据；台账防污染（引用的章必须真实存在且已写到、关系 a/b 必须有角色卡）；合规硬禁词
   xiaoyu-novel gate [dir] [--fail-under N]
                          门禁分：逐章人味指数 / 人写度/ 章末钩子，按低分排序；给 --fail-under 时有未过线章节退出码 1（可接 pre-commit）
   xiaoyu-novel report [dir] [--out <文件>]
@@ -1092,6 +1118,9 @@ const HELP_TEXT = `小鱼（xiaoyu）—— 网文创作项目 CLI
   export 输出目录默认 <dir>/exports/，文件名 <书名>-<YYYYMMDD>.<扩展名>。
   brief / wc 的 chapter 可写文件名（v01-c002.md）、stem（v01-c002）、「卷-章」（1-2）或裸章号（2）。
   check 有 error 退出码 1，只有 warn 退出码 0。
+  【OPTIMIZE】brief / handoff 输出超长会自动按节压缩并标注（环境变量 XIAOYU_COMPRESS=0 关闭）；
+  check 含台账防污染（引用的章必须真实存在且已写到）与合规硬禁词。
+  【OPTIMIZE】任何文件/目录参数都可写成 @ 开头（对话里 @ 引用出来的路径原样粘贴即可，如 @novel/v01-c001.md）。
   所有命令零依赖，任意 cwd 可用；出错时退出码 1。`
 
 /** 只接受一个可选目录参数的子命令（目录参数不以 `-` 开头；--help/-h 由 main 先拦）。 */
@@ -1134,7 +1163,12 @@ function cmdHandoff(rest) {
   const picked = chapters.find((c) => c.stem === ref || c.file === chapterRef || String(c.num) === ref)
   if (!picked) fail("找不到章节「" + chapterRef + "」——章号或 vXX-cXXX 都行")
   const model = buildHandoff(root, picked.file)
-  const text = renderHandoff(model)
+  let text = renderHandoff(model)
+  // 【OPTIMIZE】功能：上下文压缩——交接卡超长（默认 12000 字）按节压缩并保留各节开头；
+  // 未超长原样输出；XIAOYU_COMPRESS=0 关闭。
+  if (process.env.XIAOYU_COMPRESS !== '0') {
+    try { text = compressText(text, { maxChars: 12000, mode: 'outline' }) } catch { /* 压缩失败用原文 */ }
+  }
   if (out) {
     writeFileSync(out, text, "utf8")
     console.log("已写入 " + out + "（" + text.length + " 字符）")
@@ -1708,8 +1742,9 @@ function cmdRelations(rest) {
   console.log('接着跑一次 xiaoyu-novel check ' + root + ' 确认账本仍然合法。')
 }
 
-function main(argv) {
-  const [command, ...rest] = argv
+// 【OPTIMIZE】体验：支持 @ 快速引用——对话输入框里 @ 出来的文件/目录带前导 @（如 @novel/v01-c001.md），这里统一去掉，位置参数与选项值一样认。
+function main(argv) {  const [command, ...rawRest] = argv
+  const rest = rawRest.map((a) => (typeof a === 'string' && a.length > 1 && a[0] === '@' ? a.slice(1) : a))
   if (command === '--help' || command === '-h' || command === 'help') {
     console.log(HELP_TEXT)
     return
@@ -1749,4 +1784,6 @@ function main(argv) {
   fail(`未知子命令「${command}」——可用：init / stats / index / export / brief / wc / ledger / check / gate / report / audit / undo / progress / setup（--help 看用法）`)
 }
 
-main(process.argv.slice(2))
+// 3.58.6 FIX：async 子命令（update / token 等）的 rejection 统一收口——原先没人接，
+// 输出英文原始堆栈且退出码随 Node 走；现在中文报错 + 退出码 1。
+Promise.resolve(main(process.argv.slice(2))).catch((e) => fail(String(e?.message ?? e)))

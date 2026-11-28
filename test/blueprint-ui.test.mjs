@@ -33,6 +33,6 @@ test('后端路由：blueprint GET/POST + quality-trend 三条齐', () => {
   assert.match(index, /route === 'blueprint' && req\.method === 'GET'/)
   assert.match(index, /route === 'blueprint' && req\.method === 'POST'/)
   assert.match(index, /route === 'quality-trend' && req\.method === 'GET'/)
-  assert.match(index, /serializeBlueprint\(body\.chapter, body\)/, 'POST 必须过三填闸')
+  assert.match(index, /serializeBlueprint\(body\.chapter, body(?:, [^)]*)?\)/, 'POST 必须过三填闸')
   assert.match(index, /cachedResult\('quality-trend'/, '趋势必须 TTL 缓存')
 })

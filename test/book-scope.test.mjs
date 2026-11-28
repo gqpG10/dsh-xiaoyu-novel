@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdtempSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { tmpdir } from 'node:os'
+import { resolveNovelRoot } from '../lib/panel-core.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const panel = readFileSync(path.join(root, 'lib/standalone-panel.html'), 'utf8')
@@ -23,7 +25,11 @@ test('后端：没有 novel 参数时不许替用户挑（多本就 422）', () 
 })
 
 test('后端：单书工作区自动用它（唯一解，不算猜默认）', () => {
-  assert.ok(core.includes('if (found.length === 1) return found[0]'), '单书自动')
+  // 3.58.5 起断言行为而非文本：只有一本书时，不带 novel 也能定位到它
+  const ws = mkdtempSync(path.join(tmpdir(), 'xiaoyu-scope-'))
+  mkdirSync(path.join(ws, 'only', 'chapters'), { recursive: true })
+  const r = resolveNovelRoot(ws, { list: () => [{ path: ws }] }, undefined)
+  assert.equal(r, path.join(ws, 'only'))
 })
 
 test('缓存键必须带书目录（否则切书命中老书缓存）', () => {

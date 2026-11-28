@@ -94,6 +94,7 @@ import {
   listWorkspaces,
   mutateChapterBody,
   mutateChapterStatus,
+  restoreChapterRaw,
   mutateForeshadowStatus,
   mutateOutlineBody,
   mutatePhase,
@@ -120,7 +121,7 @@ import { chapterLedgerHint, ledgerStats } from './lib/ledger-stats.mjs'
 // 0.16.0 清账本：超长条目压成结论（明细外置）、超期伏笔升推进，一键可撤销。
 import { applyLedgerClean, describePlan, planLedgerClean, undoLedgerClean } from './lib/ledger-clean.mjs'
 // 0.15.3 本章出场名单：关系图按当前章节过滤节点。
-import { chapterCast, castMatrix } from './lib/cast-core.mjs'
+import { chapterCast, castMatrix, matrixRows } from './lib/cast-core.mjs'
 import { chapterContext } from './lib/chapter-context.mjs'
 import { indexBrief, writeFullBrief } from './lib/index-brief.mjs'
 import { readBlueprint, listBlueprints, serializeBlueprint, blueprintStats, qualityOfBlueprint } from './lib/chapter-blueprint.mjs'
@@ -142,12 +143,12 @@ import { preflightChapters, summarizePreflight } from './lib/preflight.mjs'
 import { detectRepeatedImagery, rhythmCurve, detectCharacterAbsence, summarizeCross } from './lib/cross-chapter.mjs'
 import { classifyCharacters, filterForGraph, summarizeCast } from './lib/cast-filter.mjs'
 import { scanBooks, markRegistered, summarizeScan } from './lib/book-scan.mjs'
-import { setNovelDirCtx } from './lib/panel-core.mjs'
+import { runWithNovelDir, rememberCurrentBook } from './lib/panel-core.mjs'
 import { beginLogin, finishLogin, parsePastedCookie, readLoginSession, findChrome } from './lib/fanqie-login.mjs'
 import { checkLogin, saveAuth, loadAuth, publishChapter as fanqiePublish, readLedger, markPublished } from './lib/fanqie-publish.mjs'
-import { bibleUsage, touchBible, summarizeChapter, readPrevMemory } from './lib/living-bible.mjs'
+import { bibleUsage, touchBible, summarizeChapter } from './lib/living-bible.mjs'
 import { scanAttributeConflicts, scanTimelineConflicts } from './lib/consistency-core.mjs'
-import { complianceScan } from './lib/compliance-core.mjs'
+import { complianceScan, complianceScanChapter } from './lib/compliance-core.mjs'
 import { scanRadar } from './lib/trend-radar.mjs'
 // 静态体检（check 路由）与 CLI check 同源：直接复用 novel-parse 的检查器。
 import { checkProject } from './lib/novel-parse.mjs'
@@ -163,6 +164,27 @@ import { commitAll, gitAvailable, initRepo, listCommits, repoStatus, restoreFile
 import { buildHandoff, renderHandoff } from './lib/handoff-core.mjs'
 import { applyRelationStarts, proposeRelationStarts } from './lib/relations-tools.mjs'
 import { applyRelationDedupe, planRelationDedupe } from './lib/relations-dedupe.mjs'
+// ── 【OPTIMIZE】优化子模块：各自独立、可单独替换（设计见各文件头注释）──────────
+// 架构：运行状态监控（每路由耗时/成功率/性能报告）+ 长任务（进度/分段/暂停恢复取消）。
+import { createPerfMonitor } from './lib/perf-monitor.mjs'
+import { createJobStore, jobProgress, runSegmented } from './lib/job-core.mjs'
+// 架构：上下文缓存（TTL 3600s；后端可替换：harness-cache 预留 → node:sqlite → JSON → 内存）。
+import { cachedDoc, createContextCache } from './lib/context-cache.mjs'
+import { cacheStats, clearCache as clearReadCache } from './lib/read-cache.mjs'
+import { resultCacheStats } from './lib/result-cache.mjs'
+// 功能：台账防污染（check 的代码检查点）。
+import { ledgerGuardProblems } from './lib/ledger-check.mjs'
+// 功能：上下文压缩（交接卡控长）。
+import { compressText } from './lib/context-compress.mjs'
+// 体验：配置备份/还原 + 路由清单（工具描述与参数说明）。
+import { applyConfigRestore, collectConfigBackup, planConfigRestore, validateBackup } from './lib/config-backup.mjs'
+import { ROUTE_MANIFEST } from './lib/route-manifest.mjs'
+// 功能：整本书删除（默认进工作区回收站，可恢复；彻底删除需二次确认）。
+import { deleteBookForever, inspectBook, listBookTrash, moveBookToTrash, purgeBookTrashItem, restoreBook } from './lib/book-delete.mjs'
+// 日志/错误：统一分级 + 脱敏 + Agent 可读错误负载；输出：响应形状自检。
+import { createLogger, redactSecrets, summarizeError } from './lib/log-core.mjs'
+import { toErrorPayload } from './lib/error-core.mjs'
+import { checkResponseShape } from './lib/schema-core.mjs'
 
 // loadYamlLib / resolveDshHome 已迁至 lib/yaml-loader.mjs（创作台业务层与
 // 安装器共用，避免 panel-core 反向 import 主入口）；这里再导出保住本入口的
@@ -1260,6 +1282,12 @@ function readBody(req, res) {
         // done 置真必须在解析成功之后：先置真再走 catch，rejectWith 的 done
         // 守卫会把 400 拒绝吞掉——promise 永不结算，handler 挂死（坏 JSON 必挂）。
         const parsed = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+        // 3.58.6 FIX 顶层类型：null / 数组 / 标量回 400（原先放行后 body.path
+        // 抛 TypeError 回 500）。
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          rejectWith(400, 'invalid JSON body (top-level value must be an object)')
+          return
+        }
         done = true
         resolve(parsed)
       } catch {
@@ -1279,7 +1307,18 @@ function readBody(req, res) {
   })
 }
 
+let shapeWarned = 0
+
 function json(res, status, payload) {
+  // 【OPTIMIZE】输出：响应形状自检——契约是 { ok: boolean[, error: string] }；不符只 warn
+  // （前 20 次），绝不改写或拦回包，方便程序化消费时排查格式漂移。
+  if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+    const shape = checkResponseShape(payload)
+    if (!shape.ok && shapeWarned < 20) {
+      shapeWarned += 1
+      try { createLogger(console, 'xiaoyu-novel').warn('响应形状不符 { ok, error } 契约: ' + shape.issues.join('；')) } catch { /* 日志失败不影响回包 */ }
+    }
+  }
   // 无缩进序列化：状态快照等响应可到百 KB 量级，缩进纯增体积（客户端自行格式化）
   const text = JSON.stringify(payload)
   res.writeHead(status, {
@@ -1297,6 +1336,9 @@ const SANITIZE_PLUGIN_ROOT = PLUGIN_ROOT.replace(/[\\/]+$/, '')
 /** 私有库版本检测缓存（1 小时；fresh=1 强制现测）——外网抖动不该让面板反复等。 */
 const GITHUB_VERSION_TTL_MS = 60 * 60 * 1000
 let githubVersionCache = { at: 0, info: null }
+
+/** 自升级互斥（3.58.6 FIX）：两次并发 POST self-update 会同时备份并覆盖插件目录。 */
+let selfUpdateBusy = false
 
 /**
  * 私有库版本检测：仓库来源 = package.json 的 dsh.githubRepo / repository.url，
@@ -1341,7 +1383,8 @@ function sanitizeMessage(message) {
   text = text.split(SANITIZE_PLUGIN_ROOT).join('~')
   text = text.split(SANITIZE_HOME_DIR).join('~')
   if (SANITIZE_DSH_HOME !== null) text = text.split(SANITIZE_DSH_HOME).join('~')
-  return text
+  // 【OPTIMIZE】安全：任何对外/入日志的错误文本先过一遍凭据脱敏（token/cookie/Authorization）。
+  return redactSecrets(text)
 }
 
 /**
@@ -1654,6 +1697,47 @@ function recordProgress(novelDir, words, perChapter) {
   } catch { /* 进度记账失败不影响门禁 */ }
 }
 
+/**
+ * 【OPTIMIZE】功能：check 的两段增量——台账防污染（幻觉类 error / 格式类 warn）与
+ * 合规硬禁词（error）。面板 check 与 CLI check 同源，是预设里「置 accepted 前跑 check」
+ * 的代码检查点：模型写进账本的幻觉引用、正文里的平台硬禁词在这里被程序拦下。
+ */
+function ledgerAndComplianceProblems(novelDir) {
+  const out = []
+  let yamlParse = null
+  try {
+    const lib = loadYamlLib(resolveDshHome())
+    if (lib !== null && lib !== undefined && typeof lib.parse === 'function') yamlParse = (t) => lib.parse(t)
+  } catch { yamlParse = null }
+  try { out.push(...ledgerGuardProblems(novelDir, { yamlParse })) } catch { /* 账本校验失败不影响体检主体 */ }
+  try {
+    for (const c of complianceScan(novelDir).chapters) {
+      const words = [...new Set(c.hits.filter((h) => h.level === 'error').map((h) => h.word))]
+      if (words.length === 0) continue
+      out.push({ level: 'error', file: 'chapters/' + c.file, message: '合规硬禁词命中 ' + words.slice(0, 5).join('、') + '（删改后才能定稿，详见合规体检）' })
+    }
+  } catch { /* 合规扫描失败不影响体检主体 */ }
+  return out
+}
+
+/**
+ * 请求失败日志（3.58.6 OPTIMIZE 日志分级）：4xx 是入参/状态类预期错误，
+ * info 级只记 message；5xx 是真故障，error 级带堆栈——在 DSH 调试面板里按
+ * 级别过滤即可区分「用户传错参数」和「插件自己出 bug」。日志写失败自吞，
+ * 绝不影响回包。
+ */
+function logRequestError(ctx, status, err) {
+  try {
+    // 【OPTIMIZE】日志：统一走 lib/log-core——分级（4xx info / 5xx error）、脱敏、长堆栈
+    // 摘要（只留关键帧）；DSH 调试面板按级别过滤即可区分「传错参数」与「插件出 bug」。
+    const logger = createLogger(ctx?.logger ?? console, 'xiaoyu-novel.创作台')
+    const prefix = 'xiaoyu-novel 创作台: 请求处理失败: '
+    const brief = summarizeError(err, { maxStackLines: 6 })
+    if (status >= 500) logger.error(prefix + brief.message + (brief.stack ? '\n' + brief.stack : ''))
+    else logger.info(prefix + brief.message)
+  } catch { /* 日志通道故障不影响回包 */ }
+}
+
 export async function registerCreatorRoutes(ctx) {
   const webServer = ctx?.webServer
   if (!webServer || typeof webServer.register !== 'function') {
@@ -1688,10 +1772,27 @@ export async function registerCreatorRoutes(ctx) {
     return text
   }
 
-  return registerPrefixRouteWithRetry(webServer, {
-    kind: 'prefix',
-    path: '/api/xiaoyu-novel',
-    handler: async (req, res) => {
+  // 【OPTIMIZE】架构：运行状态监控 + 长任务仓 + 上下文缓存，随路由注册创建（宿主热重载
+  // 重建插件纤维时随之丢弃重建，不残留旧状态）。上下文缓存默认 TTL 3600 秒，后端按
+  // 环境自动选（见 lib/context-cache.mjs：harness-cache 预留 → node:sqlite → JSON → 内存），
+  // 异步初始化，没就绪前路由直接读盘，行为与原先一致。
+  const perf = createPerfMonitor()
+  const jobs = createJobStore()
+  let ctxCache = null
+  try {
+    createContextCache({ namespace: 'static', dir: path.join(resolveDshHome(), 'plugins-data', 'dsh-xiaoyu-novel'), ttlMs: 3600_000, ctx, holdOpen: false })
+      .then((cache) => { ctxCache = cache }, () => { ctxCache = null })
+  } catch { ctxCache = null }
+
+  // 3.58.6 FIX 请求级书目录隔离：整段路由处理函数（围栏检查 + if 链）。
+  // 原先「当前书目录」是 panel-core 的模块级变量：入口设一次、注释写着
+  // 「落地还原在 finally」但根本没有 finally。handler 是 async（读体会 await
+  // 让出事件循环），并发请求互相覆盖——A（书二）等读体期间 B（没带 novel）
+  // 把上下文清掉，A 恢复后 resolveNovelRoot 读到的是 B 的状态：写进书一或
+  // 报 422。现在由下方 handler 用 runWithNovelDir（AsyncLocalStorage）给每个
+  // 请求开独立作用域，这里整段在作用域内执行，await 续段读到的仍是自己那本。
+  // （函数体沿用原先 6 空格缩进，未重排，diff 最小。）
+  async function handleRequest(req, res) {
       if (!isTrustedApiRequest(req, trustedHostsOf())) {
         // 错误形状契约（本文件 §路由要点：「错误形状统一 { ok: false, error }」）：
         // 围栏 403 也带 ok:false，客户端形状检查不必对这一条网开一面。
@@ -1703,14 +1804,30 @@ export async function registerCreatorRoutes(ctx) {
         const url = new URL(req.url, 'http://dsh.internal')
         const route = url.pathname.replace(/^\/api\/xiaoyu-novel\/?/, '')
         // 3.48.0 请求级书目录：?novel=E:/小说创作/novel2 指定用哪本书。
-        // 设置一次，下面 96 个 resolveNovelRoot 调用自动生效，落地还原在 finally。
-        setNovelDirCtx(url.searchParams.get('novel'))
+        // 3.58.6 起书目录由外层 handler 用 runWithNovelDir 注入 AsyncLocalStorage
+        // 作用域（与 URL 解析无关、随请求结束自动消失），下面所有
+        // resolveNovelRoot 调用经 currentNovelDirCtx() 自动读到它。
+        // 3.58.5 带 novel 的请求 → 后端顺手把"当前书"记到工作区根，
+        // 下次没带 novel 也能定位（前端 iframe 的 localStorage 不可靠）。
+        try {
+          const _nv = url.searchParams.get('novel')
+          const _ws = url.searchParams.get('path')
+          if (_nv && _ws) rememberCurrentBook(_nv, _ws)
+        } catch { /* 记不住不影响请求 */ }
         // ── 静态样式：面板 CSS 正文（lib/base.css）按请求现读下发 ──────────
         // 客户端只注入 <link href="/api/xiaoyu-novel/client.css">，正文现读——
         // 改样式无需重启，GUI 刷新即生效（no-cache）。同前缀、已被围栏把关。
         if (route === 'client.css' && req.method === 'GET') {
           try {
-            const css = await readFile(new URL('./lib/base.css', import.meta.url), 'utf8')
+            // 【OPTIMIZE】架构：面板 CSS/HTML 按内容指纹（mtime+size）走上下文缓存，不再每请求
+            // 整读磁盘；文件一改指纹即变，改完刷新仍即时生效。
+            let css = ''
+            try {
+              css = ctxCache === null
+                ? await readFile(new URL('./lib/base.css', import.meta.url), 'utf8')
+                : await cachedDoc(fileURLToPath(new URL('./lib/base.css', import.meta.url)), ctxCache)
+            } catch { css = '' }
+            if (typeof css !== 'string' || css === '') throw new Error('base.css 不可读')
             const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip')
             if (acceptsGzip) {
               const zipped = gzipSync(Buffer.from(css, 'utf8'))
@@ -1744,7 +1861,10 @@ export async function registerCreatorRoutes(ctx) {
         if (route === 'panel' && req.method === 'GET') {
           let html = ''
           try {
-            html = await readFile(new URL('./lib/standalone-panel.html', import.meta.url), 'utf8')
+            // 【OPTIMIZE】架构：同上，295KB 的面板 HTML 走上下文缓存（内容指纹随 mtime 变）。
+            html = ctxCache === null
+              ? await readFile(new URL('./lib/standalone-panel.html', import.meta.url), 'utf8')
+              : (await cachedDoc(fileURLToPath(new URL('./lib/standalone-panel.html', import.meta.url)), ctxCache) ?? '')
           } catch { /* 下面按缺失处理 */ }
           if (html === '') {
             json(res, 500, { ok: false, error: '独立版面板文件缺失（lib/standalone-panel.html）' })
@@ -1826,32 +1946,49 @@ export async function registerCreatorRoutes(ctx) {
               json(res, 200, { ok: true, kind: 'up-to-date', from: curVer, to: hit.tag, repo: ghRepo })
               return
             }
-            const out = await applyGithubUpdate({
-              repo: ghRepo,
-              tag: hit.tag,
-              pluginRoot: PLUGIN_ROOT,
-              backupRoot: path.join(path.dirname(PLUGIN_ROOT), '.backup'),
-              token,
-              pinnedRepo: ghRepo,
-            })
-            if (out.ok) {
-              await recordUpdate(path.join(path.dirname(PLUGIN_ROOT), '.backup'), {
-                at: new Date().toISOString(),
-                repo: out.repo,
-                tag: out.tag,
-                from: out.from,
-                to: out.to,
-                backupDir: out.backupDir,
+            // 3.58.6 FIX 升级互斥：进行中直接回 ok:false（kind: busy），不重复
+            // 备份/覆盖插件目录；整个换盘过程在 try/finally 里，成功失败都解锁。
+            if (selfUpdateBusy) {
+              json(res, 200, { ok: false, kind: 'busy', error: '升级正在进行中，请等它结束后再试' })
+              return
+            }
+            selfUpdateBusy = true
+            try {
+              const out = await applyGithubUpdate({
+                repo: ghRepo,
+                tag: hit.tag,
+                pluginRoot: PLUGIN_ROOT,
+                backupRoot: path.join(path.dirname(PLUGIN_ROOT), '.backup'),
+                token,
+                pinnedRepo: ghRepo,
               })
-              invalidateVersionCache()
-              githubVersionCache = { at: 0, info: null }
-              json(res, 200, {
-                ok: true, kind: 'installed', from: out.from ?? null, to: out.to ?? null,
-                restartRequired: true, repo: out.repo, tag: out.tag,
-                backupDir: sanitizeWithRoots(String(out.backupDir ?? '')),
-              })
-            } else {
-              json(res, 200, { ok: false, kind: out.kind || 'failed', error: sanitizeWithRoots(String(out.error || '更新失败')) })
+              if (out.ok) {
+                // 升级记录只是留痕：写不进去（磁盘只读/被占用）不该把「已经装成功」
+                // 报成失败——否则面板会误导主人重复点升级。
+                try {
+                  await recordUpdate(path.join(path.dirname(PLUGIN_ROOT), '.backup'), {
+                    at: new Date().toISOString(),
+                    repo: out.repo,
+                    tag: out.tag,
+                    from: out.from,
+                    to: out.to,
+                    backupDir: out.backupDir,
+                  })
+                } catch (recErr) {
+                  ctx.logger?.warn?.('xiaoyu-novel 创作台: 升级记录写入失败（不影响已装好的新版）: ' + String(recErr?.message ?? recErr))
+                }
+                invalidateVersionCache()
+                githubVersionCache = { at: 0, info: null }
+                json(res, 200, {
+                  ok: true, kind: 'installed', from: out.from ?? null, to: out.to ?? null,
+                  restartRequired: true, repo: out.repo, tag: out.tag,
+                  backupDir: sanitizeWithRoots(String(out.backupDir ?? '')),
+                })
+              } else {
+                json(res, 200, { ok: false, kind: out.kind || 'failed', error: sanitizeWithRoots(String(out.error || '更新失败')) })
+              }
+            } finally {
+              selfUpdateBusy = false
             }
             return
           }
@@ -2069,14 +2206,18 @@ export async function registerCreatorRoutes(ctx) {
           // 快照是原文逐字节副本：直接回写，不做 frontmatter 重排（撤销要的是
           // 「和改之前一模一样」，不是「格式等价的正文」）。
           const restoredBody = stripChapterFrontmatter(backup.text)
-          writeFileSync(path.join(novelDir, 'chapters', safe), backup.text, 'utf8')
+          // 3.58.6 FIX 走统一写入口 restoreChapterRaw：原先 writeFileSync 裸写——
+          // 非原子、不失效读缓存、绕过 baseHash 冲突保护。现在仍是快照逐字节
+          // 回写（撤销必须「和改之前一模一样」），但原子落盘 + 清缓存 + 带
+          // 冲突保护，并把写后真实指纹回给客户端当下一轮 base_hash。
+          const undone = restoreChapterRaw(novelDir, safe, backup.text, { baseHash: sha256(full) })
           const analyzed = analyzeChapter(restoredBody)
           json(res, 200, {
             ok: true,
             human: analyzed.score,
             detector: analyzed.detector?.score ?? null,
             at: backup.at,
-            hash: sha256(backup.text),
+            hash: undone?.hash ?? sha256(backup.text),
             canUndo: latestUndo(novelDir, safe) !== null,
           })
           return
@@ -2119,9 +2260,23 @@ export async function registerCreatorRoutes(ctx) {
         if (route === 'book-scan' && req.method === 'GET') {
           // 3.48.0 扫描工作区内所有书（同一工作区可有多本：novel / novel2 …）
           const pathParam = url.searchParams.get('path')
-          const depth = Number(url.searchParams.get('depth')) || 2
-          let scanRoot = resolveNovelRoot(pathParam, ctx.workspaceRegistry)
-          // resolveNovelRoot 会返回具体书目录，这里要往上退到工作区根
+          // 3.58.6 FIX 深度上限 6：原先无上限，超大 depth 让同步递归扫描长时间占住事件循环。
+          const depthRaw = Number(url.searchParams.get('depth')) || 2
+          const depth = Math.min(6, Math.max(1, Math.trunc(depthRaw)))
+          // 3.58.3 **扫描书库不需要先选书**：以前这里走 resolveNovelRoot，而多本书的
+          // 工作区没带 novel 会 422 —— 于是"没选书→扫不了书库→没书可选"死锁。
+          // 扫书库是"选书之前"的动作，只校验 path 是已注册工作区即可。
+          if (typeof pathParam !== 'string' || !pathParam.trim()) {
+            json(res, 422, { ok: false, error: '缺少 path 参数（工作区根目录绝对路径）' })
+            return
+          }
+          const allowedWs = new Set(listWorkspaces(ctx.workspaceRegistry).map((w) => w.path))
+          if (!allowedWs.has(path.resolve(pathParam))) {
+            json(res, 403, { ok: false, error: 'path 不在已注册工作区内，已拒绝：' + path.resolve(pathParam) })
+            return
+          }
+          let scanRoot = path.resolve(pathParam)
+          // scanRoot 就是工作区根
           const wss = listWorkspaces(ctx.workspaceRegistry).map((w) => w.path)
           if (pathParam) scanRoot = path.resolve(pathParam)
           const r = scanBooks(scanRoot, { depth, limit: 60 })
@@ -2793,7 +2948,8 @@ export async function registerCreatorRoutes(ctx) {
           // 蓝图三填（goal/conflict/hook）：校验闸在 serializeBlueprint，齐才落盘。
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
-          const packed = serializeBlueprint(body.chapter, body)
+          // 3.58.6 FIX：传旧蓝图——提交里没带 beat_* 时保留 agent 写好的六节拍。
+          const packed = serializeBlueprint(body.chapter, body, readBlueprint(novelDir, body.chapter))
           if (!packed.ok) { json(res, 400, packed); return }
           const dir = path.join(novelDir, 'blueprints')
           mkdirSync(dir, { recursive: true })
@@ -2833,9 +2989,11 @@ export async function registerCreatorRoutes(ctx) {
           // 到期伏笔/信息差警戒），30s TTL 缓存同 cast-matrix 策略。
           const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
           const stem = url.searchParams.get('chapter') || ''
-          if (stem === '') { json(res, 400, { error: 'chapter required' }); return }
-          const { value: matrix } = cachedResult('cast-matrix', 'ttl-' + Math.floor(Date.now() / 30000), () => castMatrix(novelDir))
-          const rows = (matrix && matrix.rows) || (matrix && matrix.cast) || []
+          if (stem === '') { json(res, 400, { ok: false, error: 'chapter required' }); return }
+          const { value: matrix } = cachedResult('cast-matrix', 'ttl-' + Math.floor(Date.now() / 30000) + '/' + novelDir, () => castMatrix(novelDir))
+          // 3.58.6 FIX：castMatrix 返回 { files, names, cells }，原先取的 .rows / .cast
+          // 不存在，rows 恒空 → chapterContext 每次回落到全文扫名（矩阵白算）。
+          const rows = matrixRows(matrix)
           const { value: ctxPack } = cachedResult('chapter-context', 'ttl-' + Math.floor(Date.now() / 30000) + '/' + novelDir + '/' + stem, () => chapterContext(novelDir, stem, rows))
           json(res, 200, ctxPack)
           return
@@ -3309,7 +3467,7 @@ function styleRegisterGroup(register) {
             const format = checkFormat(novelDir)
             const seen = new Set()
             const list = []
-            for (const p of checkProject(novelDir).problems.concat(format.problems)) {
+            for (const p of checkProject(novelDir).problems.concat(format.problems).concat(ledgerAndComplianceProblems(novelDir))) {
               const key = p.level + '|' + p.file + '|' + p.message
               if (seen.has(key)) continue
               seen.add(key)
@@ -3385,6 +3543,22 @@ function styleRegisterGroup(register) {
         if (route === 'chapter-status' && req.method === 'POST') {
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
+          // 【OPTIMIZE】合规：定稿门禁——reject 级（平台硬禁词）命中的章不得置 accepted；
+          // 词库可由 novel/compliance.yml 扩充；XIAOYU_COMPLIANCE_GATE=0 可关。
+          if (body.status === 'accepted' && process.env.XIAOYU_COMPLIANCE_GATE !== '0') {
+            let scan = null
+            try { scan = complianceScanChapter(novelDir, String(body.file ?? '')) } catch { scan = null }
+            if (scan !== null && scan.ok && scan.reject > 0) {
+              const words = [...new Set(scan.hits.filter((h) => h.level === 'error').map((h) => h.word))]
+              json(res, 422, {
+                ok: false,
+                error: '《' + String(body.file ?? '') + '》有 ' + scan.reject + ' 处合规硬禁词命中（' + words.slice(0, 5).join('、') + '），删改后才能定稿',
+                code: 'COMPLIANCE_REJECT', status: 422, retryable: false,
+                hint: '改正文或在该书 novel/compliance.yml 调整词库后再置 accepted',
+              })
+              return
+            }
+          }
           const stRes = mutateChapterStatus(novelDir, body.file, body.status)
           json(res, 200, stRes || {})
           return
@@ -3534,7 +3708,7 @@ function styleRegisterGroup(register) {
             // 3.16.1 改 TTL 缓存：Android /storage 上 novelFingerprint 要 stat
             // 约 250 个文件（~3 秒），指纹法比计算还慢；写路径有 invalidateAllCaches
             // 显式失效，30 秒 TTL 对只读矩阵足够新鲜。
-            const { value: matrix } = cachedResult('cast-matrix', 'ttl-' + Math.floor(Date.now() / 30000), () => castMatrix(novelDir))
+            const { value: matrix } = cachedResult('cast-matrix', 'ttl-' + Math.floor(Date.now() / 30000) + '/' + novelDir, () => castMatrix(novelDir))
             json(res, 200, matrix)
           } catch (error) {
             const status = error && error.status ? error.status : 500
@@ -3779,7 +3953,13 @@ function styleRegisterGroup(register) {
           // 写手拿一张就能开写，不必通读五本账。只读。
           const novelDir = resolveNovelRoot(url.searchParams.get("path"), ctx.workspaceRegistry)
           const model = buildHandoff(novelDir, url.searchParams.get("file"))
-          json(res, 200, { ...model, markdown: renderHandoff(model) })
+          // 【OPTIMIZE】功能：上下文压缩——交接卡超长（默认 12000 字）按节压缩并保留各节
+          // 开头，防长篇连载把写手上下文撑爆；XIAOYU_COMPRESS=0 关闭。未超长原样返回。
+          let card = renderHandoff(model)
+          if (process.env.XIAOYU_COMPRESS !== '0') {
+            try { card = compressText(card, { maxChars: 12000, mode: 'outline' }) } catch { /* 压缩失败用原文 */ }
+          }
+          json(res, 200, { ...model, markdown: card })
           return
         }
 
@@ -3882,6 +4062,18 @@ function styleRegisterGroup(register) {
           // 一章失败不拖累其他章；前端必须先预览确认再调这里。
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
+          // 【OPTIMIZE】功能：长任务——async:true 时全书替换转后台分段执行（每段更新进度、
+          // 让出事件循环、段间响应暂停/取消），立即返回 job；不带 async 走原同步路径，面板
+          // 行为不变。用 GET job-status?id=… 查进度，POST job-pause/resume/cancel 控制。
+          if (body.async === true && !body.file) {
+            let files = []
+            try { files = readdirSync(path.join(path.resolve(novelDir), 'chapters')).filter((f) => /\.md$/i.test(f)).sort() } catch { files = [] }
+            const job = jobs.create({ kind: 'replace', label: '全书替换：' + String(body.find ?? '').slice(0, 20), total: files.length })
+            runSegmented(files, { store: jobs, job, segmentSize: 4, onItem: (file) => replaceInNovel(novelDir, body.find, body.replace, { file }) })
+              .then((r) => { if (r && r.succeeded > 0) invalidateAllCaches() }, () => {})
+            json(res, 202, { ok: true, job: jobs.get(job.id), progress: jobProgress(jobs.get(job.id)) })
+            return
+          }
           json(res, 200, replaceInNovel(novelDir, body.find, body.replace, { file: body.file }))
           return
         }
@@ -3893,20 +4085,217 @@ function styleRegisterGroup(register) {
           return
         }
 
-        json(res, 404, { ok: false, error: `no such route: ${req.method} /api/xiaoyu-novel/${route}` })
+        // ── 【OPTIMIZE】新增路由：性能报告 / 路由清单 / 长任务控制 / 配置备份还原 ──────
+        if (route === 'perf-report' && req.method === 'GET') {
+          // 运行状态监控：每路由调用数/成功率/分位耗时/慢请求/最近错误 + 三层缓存命中。
+          let contextCache = null
+          try { contextCache = ctxCache === null ? null : ctxCache.stats() } catch { contextCache = null }
+          let read = null
+          try { read = cacheStats() } catch { read = null }
+          json(res, 200, { ok: true, perf: perf.report(), caches: { context: contextCache, result: resultCacheStats(), read } })
+          return
+        }
+
+        if (route === 'routes' && req.method === 'GET') {
+          // 工具列表的等价物：路由 + 参数说明（lib/route-manifest.mjs）。
+          json(res, 200, { ok: true, prefix: '/api/xiaoyu-novel', count: ROUTE_MANIFEST.length, routes: ROUTE_MANIFEST })
+          return
+        }
+
+        if (route === 'job-status' && req.method === 'GET') {
+          const job = jobs.get(String(url.searchParams.get('id') ?? ''))
+          if (job === null) {
+            json(res, 404, { ok: false, error: '任务不存在或已过期', code: 'JOB_NOT_FOUND', status: 404, retryable: false, hint: '任务只在进程内存活，进程重启后即丢；重新发起即可' })
+            return
+          }
+          json(res, 200, { ok: true, job, progress: jobProgress(job) })
+          return
+        }
+
+        if ((route === 'job-pause' || route === 'job-resume' || route === 'job-cancel') && req.method === 'POST') {
+          const body = await readBody(req, res)
+          const id = String(body.id ?? '')
+          const verb = route === 'job-pause' ? 'pause' : route === 'job-resume' ? 'resume' : 'cancel'
+          const changed = jobs[verb](id)
+          const job = jobs.get(id)
+          if (job === null) {
+            json(res, 404, { ok: false, error: '任务不存在或已过期', code: 'JOB_NOT_FOUND', status: 404, retryable: false, hint: '任务只在进程内存活，进程重启后即丢；重新发起即可' })
+            return
+          }
+          json(res, changed ? 200 : 409, changed
+            ? { ok: true, job, progress: jobProgress(job) }
+            : { ok: false, error: '任务当前状态 ' + job.status + ' 不允许 ' + verb, code: 'JOB_STATE', status: 409, retryable: false, hint: 'running 可 pause/cancel，paused 可 resume/cancel，已结束的不能再操作' })
+          return
+        }
+
+        if (route === 'config-backup' && req.method === 'GET') {
+          // 全量配置备份（JSON 附件）：DSH home 插件文件 + 各书配置/设定/账本；不含正文与凭据。
+          const backup = collectConfigBackup({ dshHome: resolveDshHome(), workspaces: workspaceRoots(), pluginVersion: pluginVersion() })
+          const text = JSON.stringify(backup, null, 1)
+          const d = new Date()
+          const p = (n) => String(n).padStart(2, '0')
+          const fileName = 'xiaoyu-config-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '.json'
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': Buffer.byteLength(text),
+            'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(fileName),
+            'cache-control': 'no-store',
+          })
+          res.end(text)
+          return
+        }
+
+        if (route === 'config-restore' && req.method === 'POST') {
+          // 还原：目标必须落在当前 DSH home / 已登记工作区内，书目录必须仍存在；写前留
+          // .bak-config-<时间戳>；patch 层只备份不还原（托管块由安装器按当前插件生成）。
+          const body = await readBody(req, res)
+          const check = validateBackup(body.backup)
+          if (!check.ok) {
+            json(res, 400, { ok: false, error: '备份包无效：' + check.error, code: 'BAD_BACKUP', status: 400, retryable: false, hint: '请选择「备份配置」导出的 JSON 文件' })
+            return
+          }
+          const dshHome = resolveDshHome()
+          const plan = planConfigRestore(body.backup, { dshHome, workspaces: workspaceRoots() })
+          if (!plan.ok) {
+            json(res, 400, { ok: false, error: '还原计划失败：' + String(plan.error ?? ''), code: 'BAD_BACKUP', status: 400, retryable: false, hint: '备份包内容不完整' })
+            return
+          }
+          let yamlParse = null
+          try {
+            const lib = loadYamlLib(dshHome)
+            if (lib !== null && lib !== undefined && typeof lib.parse === 'function') yamlParse = (t) => lib.parse(t)
+          } catch { yamlParse = null }
+          const d = new Date()
+          const p = (n) => String(n).padStart(2, '0')
+          const stamp = String(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds())
+          const out = applyConfigRestore(body.backup, plan, { stamp, yamlParse, dshHome })
+          if (out.written.length > 0) { try { clearReadCache() } catch { /* 读缓存清不掉下次 stat 也会发现 */ } invalidateAllCaches() }
+          const clean = out.skipped.length === 0
+          const good = out.written.length > 0 || clean
+          json(res, good ? 200 : 422, {
+            ok: good,
+            written: out.written,
+            skipped: out.skipped,
+            backups: out.backups,
+            ...(good ? { hint: out.written.length > 0 ? 'DSH home 层文件下次启动生效；刷新面板查看各书配置' : '' } : { error: '没有任何文件被还原（见 skipped 原因）', code: 'RESTORE_NOOP', status: 422, retryable: false }),
+          })
+          return
+        }
+
+        // ── 整本书删除（3.59.0）：book-info / book-delete / book-trash / book-restore / book-trash-purge ──
+        // 默认整本书移入 <工作区>/.xiaoyu-book-trash/（可恢复）；mode:'purge' 彻底删除需
+        // confirm_name 等于书目录名。围栏与状态码见 lib/book-delete.mjs（错误带 statusCode，
+        // 走统一 catch → Agent 可读负载）。
+        if (route === 'book-info' && req.method === 'GET') {
+          const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
+          json(res, 200, { ok: true, book: inspectBook(novelDir) })
+          return
+        }
+
+        if (route === 'book-delete' && req.method === 'POST') {
+          const body = await readBody(req, res)
+          const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
+          const wsRoot = path.resolve(String(body.path ?? ''))
+          const out = body.mode === 'purge'
+            ? deleteBookForever({ novelDir, workspaceRoot: wsRoot, confirmName: body.confirm_name })
+            : moveBookToTrash({ novelDir, workspaceRoot: wsRoot })
+          try { clearReadCache() } catch { /* 读缓存清不掉下次 stat 也会发现 */ }
+          invalidateAllCaches()
+          json(res, 200, { ok: true, mode: body.mode === 'purge' ? 'purge' : 'trash', ...out })
+          return
+        }
+
+        if (route === 'book-trash' && req.method === 'GET') {
+          const wsParam = String(url.searchParams.get('path') ?? '')
+          if (!new Set(listWorkspaces(ctx.workspaceRegistry).map((w) => w.path)).has(path.resolve(wsParam))) {
+            json(res, 403, { ok: false, error: 'path 不在已注册工作区内，已拒绝', code: 'OUTSIDE_WORKSPACE', status: 403, retryable: false, hint: '先在「接入项目」里登记这个工作区' })
+            return
+          }
+          json(res, 200, { ok: true, items: listBookTrash(path.resolve(wsParam)) })
+          return
+        }
+
+        if (route === 'book-restore' && req.method === 'POST') {
+          const body = await readBody(req, res)
+          const out = restoreBook({ workspaceRoot: path.resolve(String(body.path ?? '')), id: body.id })
+          try { clearReadCache() } catch { /* 同上 */ }
+          invalidateAllCaches()
+          json(res, 200, { ok: true, ...out })
+          return
+        }
+
+        if (route === 'book-trash-purge' && req.method === 'POST') {
+          const body = await readBody(req, res)
+          if (body.confirm !== true) {
+            json(res, 422, { ok: false, error: '彻底删除不可恢复：需要 confirm:true 二次确认', code: 'CONFIRM_REQUIRED', status: 422, retryable: false, hint: '面板会弹二次确认；直接调接口请显式传 confirm:true' })
+            return
+          }
+          json(res, 200, { ok: true, ...purgeBookTrashItem({ workspaceRoot: path.resolve(String(body.path ?? '')), id: body.id }) })
+          return
+        }
+
+        // 【OPTIMIZE】架构：404 也进性能报告的错误表（拼错路由一眼可见）。
+        perf.noteError(req.method + ' /' + String(route ?? ''), 404, new Error('no such route'))
+        json(res, 404, { ok: false, error: `no such route: ${req.method} /api/xiaoyu-novel/${route}`, code: 'ROUTE_NOT_FOUND', status: 404, retryable: false, hint: 'GET /api/xiaoyu-novel/routes 查看全部路由与参数' })
       } catch (err) {
         // 错误原文（可能带本机绝对路径）留日志；对外 message 先脱敏。读体的
         // 413/408 已由 readBody 先回包再断开（err.responded），这里只留日志不
         // 重复回包；其余按 statusCode 回（读体断开 499/400、业务错误自带码），
         // 裸异常 500。
-        ctx.logger?.warn?.('xiaoyu-novel 创作台: 请求处理失败: ' + String(err?.message ?? err))
+        const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500
+        // 【OPTIMIZE】错误处理：统一 Agent 可读负载 { ok:false, error, code, status, retryable, hint }
+        // ——告诉调用方「是什么错、能不能重试、下一步做什么」；错误同时进性能报告的错误表。
+        let routeName = ''
+        try { routeName = String(new URL(req.url, 'http://dsh.internal').pathname.replace(/^\/api\/xiaoyu-novel\/?/, '').split(/[/?#]/)[0] ?? '') } catch { routeName = '' }
+        perf.noteError(req.method + ' /' + routeName, status, err)
+        logRequestError(ctx, status, err)
         if (err?.responded) return
-        json(res, Number.isInteger(err?.statusCode) ? err.statusCode : 500, {
-          ok: false,
-          error: sanitizeWithRoots(err?.message ?? String(err)),
-        })
+        json(res, status, toErrorPayload(err, { sanitize: sanitizeWithRoots }))
       }
+  }
+
+  // 3.58.6 FIX：每个请求在独立的书目录作用域里执行（见 handleRequest 上方注释）。
+  // novel 参数在这里先解析一次；畸形 requestTarget 按没带处理，handleRequest
+  // 内部再解析时照常走错误通道。同步返回 handler 的 promise，语义不变。
+  return registerPrefixRouteWithRetry(webServer, {
+    kind: 'prefix',
+    path: '/api/xiaoyu-novel',
+    handler: (req, res) => {
+      let novelParam = null
+      let routeLabel = req.method + ' /'
+      try {
+        const parsed = new URL(req.url, 'http://dsh.internal')
+        novelParam = parsed.searchParams.get('novel')
+        routeLabel = req.method + ' /' + (parsed.pathname.replace(/^\/api\/xiaoyu-novel\/?/, '').split(/[/?#]/)[0] || '')
+      } catch { /* 交给 handleRequest 报错 */ }
+      // 【OPTIMIZE】架构：运行状态监控——响应真正写完（finish）时按状态码记成败与
+      // 耗时；处理 promise 意外 reject 且响应未发出时按失败记。统计只做观测，绝不影响回包。
+      const perfHandle = perf.begin(routeLabel)
+      let responded = false
+      const done = () => {
+        if (responded) return
+        responded = true
+        perf.end(perfHandle, Number.isInteger(res.statusCode) ? res.statusCode : 200)
+      }
+      // 真 ServerResponse 有 finish 事件（响应真正写完时记）；测试里的极简假 res 没有
+      // on()——退回「处理 promise 结算后补记」，两条路都保证只记一次。
+      const hasFinish = typeof res.on === 'function'
+      if (hasFinish) res.on('finish', done)
+      const handling = runWithNovelDir(novelParam, () => handleRequest(req, res))
+      if (!hasFinish) return handling.then((v) => { done(); return v }, (err) => { throw err })
+      return handling.catch((err) => {
+        const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500
+        if (responded) perf.noteError(routeLabel, status, err)
+        else perf.fail(perfHandle, err)
+        logRequestError(ctx, status, err)
+      })
     },
+  }).then((dispose) => {
+    // 【OPTIMIZE】架构：路由注销（纤维销毁）时一并关掉上下文缓存，不留文件句柄。
+    return () => {
+      try { if (ctxCache !== null) ctxCache.close() } catch { /* 关不掉也无妨 */ }
+      dispose()
+    }
   })
 }
 
@@ -4014,6 +4403,19 @@ export function ensurePresetInstalled(ctx = {}) {
     } catch (err) {
       logger.warn?.(`xiaoyu-novel-installer: 预设文件 ${file} 复制失败（已跳过，不影响其余文件）: ${err?.message ?? err}`)
     }
+  }
+
+  // 【OPTIMIZE】功能：写「插件根指针」.plugin-root——guard.mjs 被逐字节复制到预设目录后
+  // 仍要找到本包的 lib/ledger-check.mjs 做写账后校验，靠这个指针动态 import；指针缺失
+  // 或过期时守卫静默跳过校验，不影响工具执行。内容一致不写。
+  try {
+    const pointerPath = path.join(presetDir, '.plugin-root')
+    const wanted = PLUGIN_ROOT + '\n'
+    let current = ''
+    try { current = readFileSync(pointerPath, 'utf8') } catch { /* 没有就写 */ }
+    if (current !== wanted) writeFileSync(pointerPath, wanted, 'utf8')
+  } catch (err) {
+    logger.warn?.(`xiaoyu-novel-installer: .plugin-root 指针写入失败（守卫的写账校验将跳过）: ${err?.message ?? err}`)
   }
 
   // 2) 版本标记：一致不重写（mtime 也是产物，少动一次是一次）
@@ -4216,5 +4618,8 @@ export function apply(ctx = {}, _config = {}) {
 
   registerCreatorRoutes(ctx).then(wireRouteDisposal, (error) => {
     logger.warn?.(`小鱼创作台路由注册失败（面板不可用，其余功能不受影响）: ${error?.message ?? error}`)
+  }).catch((error) => {
+    // 3.58.6 FIX：disposer 挂接自身抛错也只 warn，绝不冒成 unhandled rejection。
+    logger.warn?.(`xiaoyu-novel-installer: 创作台路由挂接失败（不影响启动）: ${error?.message ?? error}`)
   })
 }

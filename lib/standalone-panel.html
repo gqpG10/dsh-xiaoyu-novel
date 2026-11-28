@@ -134,7 +134,7 @@
 <div id="note" class="note"></div>
 
 <script>
-var BUILD = '3.58.1';
+var BUILD = '3.58.5';
 (function () {
   'use strict';
   var API = '/api/xiaoyu-novel/';
@@ -256,10 +256,34 @@ var BUILD = '3.58.1';
     };
   }, true);
 
-  function get(path, params) {
+  /* 3.58.4 选书兜底：请求回「这个工作区有 N 本书，必须先选」时，
+     不再直接报错，而是：扫书库 → 弹选书框 → 用户点一本 → 自动重发这个请求。
+     这样无论主人在哪个 tab 点什么按钮，都不会再被 422 卡住。 */
+  function pickBookThen(retry) {
+    return get('book-scan', { path: S.ws || '', depth: 2 }, true).then(function (d) {
+      var books = (d && d.books) || []
+      if (!books.length) throw new Error('这个工作区没扫到书（需要有 chapters/ 或 project.yml 的子目录）')
+      var list = books.map(function (b, i) {
+        return (i + 1) + '. ' + (b.title || '(无名)').replace(/\s*#.*$/, '') + '（' + b.chapters + ' 章）'
+      }).join('\n')
+      var pick = window.prompt('这个工作区有 ' + books.length + ' 本书，请输入编号选一本：\n\n' + list, '1')
+      if (pick === null) throw new Error('已取消：没有选书')
+      var idx = Number(pick) - 1
+      if (!(idx >= 0 && idx < books.length)) throw new Error('编号无效：' + pick)
+      var b = books[idx]
+      S.novelDir = b.novelDir
+      try { localStorage.setItem('xiaoyu.novelDir', b.novelDir) } catch (e) {}
+      note('已选书：' + (b.title || b.novelDir).replace(/\s*#.*$/, '') + ' —— 正在重试…')
+      render()
+      return retry()
+    })
+  }
+  function isPickBookError(e) {
+    var m = e && e.message ? String(e.message) : ''
+    return m.indexOf('必须先在「书库」选一本') >= 0 || m.indexOf('没有指定书目录') >= 0
+  }
+  function get(path, params, _skipPick) {
     var qs = [];
-    // 3.58.1 兜底：没选书时明确告知，不静默打到老书
-    if (!S.novelDir && S.ws) { try { note('还没选书 —— 请先在「概览 → 书库」点一本'); } catch (e) {} }
     var merged = withNovel(params);
     Object.keys(merged).forEach(function (k) {
       if (merged[k] != null) qs.push(encodeURIComponent(k) + '=' + encodeURIComponent(merged[k]));
@@ -270,14 +294,22 @@ var BUILD = '3.58.1';
         if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
         if (!d) throw new Error('返回不是 JSON（HTTP ' + r.status + '）');
         return d;
-      }); });
+      }); })
+      .catch(function (e) {
+        if (_skipPick || !isPickBookError(e)) throw e
+        return pickBookThen(function () { return get(path, params, true) })
+      });
   }
   function postJson(path, body) {
     return fetch(API + path, { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(withNovel(body)) })
       .then(function (r) { return r.json().then(function (d) {
         if (!r.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
         return d;
-      }); });
+      }); })
+      .catch(function (e) {
+        if (!isPickBookError(e)) throw e
+        return pickBookThen(function () { return postJson(path, body) })
+      });
   }
   function copy(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1482,14 +1514,30 @@ var BUILD = '3.58.1';
           '<span class="k" style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
           (cur ? '✅ ' : '') + esc(b.title || '(无名)') +
           '<span class="muted" style="font-size:11px"> · ' + b.chapters + ' 章 · ' + esc(b.novelDir.split(/[\\/]/).pop()) + '</span></span>' +
-          '<button type="button" class="sm' + (cur ? '' : ' pri') + '" data-book="' + i + '">' + (cur ? '当前' : '切换') + '</button></div>'
+          '<button type="button" class="sm' + (cur ? '' : ' pri ') + '" data-book="' + i + '">' + (cur ? '当前' : '切换') + '</button> ' +
+          '<button type="button" class="sm warn" data-del="' + i + '" title="删除整本书（默认进回收站，可恢复）">删除</button></div>'
       }).join('') + '</div>'
     } else if (s.total != null) {
       head += '<div class="muted">' + esc(s.summary || '没扫到书') + '（试着把深度调到 3）</div>'
     }
     head += '<div class="btnrow" style="margin-top:6px">' +
       '<button type="button" id="shelfScan" class="sm pri">扫描工作区内所有书</button>' +
-      '<button type="button" id="shelfScanDeep" class="sm">深度扫描（3 层）</button></div>'
+      '<button type="button" id="shelfScanDeep" class="sm">深度扫描（3 层）</button>' +
+      '<button type="button" id="shelfTrash" class="sm">回收站</button></div>'
+    // 3.59.0 整本书回收站：恢复 / 彻底删除（点「回收站」才加载，再点收起）
+    if (S.bookTrash) {
+      var items = S.bookTrash.items || []
+      head += '<div style="margin-top:10px;border-top:1px dashed #262b33;padding-top:8px"><b>整本书回收站</b> ' +
+        '<span class="muted" style="font-size:11.5px">' + (items.length ? items.length + ' 本（最多留 5 本，超量自动清最旧）' : '空') + '</span>' +
+        (items.length ? items.map(function (it) {
+          return '<div class="row" style="border-bottom:1px solid #262b33;padding:6px 0;align-items:center">' +
+            '<span class="k" style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.title || it.name) +
+            '<span class="muted" style="font-size:11px"> · ' + esc(String(it.at || '').slice(0, 16).replace('T', ' ')) + ' · ' + Math.max(1, Math.round((it.bytes || 0) / 1024)) + ' KB · ' + esc(it.novelDir) +
+            (it.restorable ? '' : ' · <span style="color:#e8c46a">原位置已有同名目录，不能自动恢复</span>') + (it.present ? '' : ' · <span style="color:#e8c46a">目录缺失</span>') + '</span></span>' +
+            (it.restorable && it.present ? '<button type="button" class="sm" data-restore="' + esc(it.id) + '">恢复</button> ' : '') +
+            '<button type="button" class="sm warn" data-purge="' + esc(it.id) + '">彻底删除</button></div>'
+        }).join('') : '') + '</div>'
+    }
     return head + '</div>'
   }
   /* 3.52.0 DSH 环境搬家：和「打包迁移」互补——那个搬书稿，这个搬整个 DSH 环境
@@ -1664,7 +1712,99 @@ var BUILD = '3.58.1';
     }
     return head + '</div>';
   }
+  /* 3.59.0 整本书删除：书库每行「删除」默认进 <工作区>/.xiaoyu-book-trash/（可恢复）；
+     「回收站」里恢复或彻底删除（二次确认）。两个绑定函数都会调本函数，靠元素标记防重复绑定。 */
+  function loadBookTrash() {
+    get('book-trash', { path: S.ws || '' }).then(function (d) { S.bookTrash = d || { items: [] }; render() })
+      .catch(function (e) { note('回收站读取失败：' + ((e && e.message) || e)) })
+  }
+  function afterBookGone(b) {
+    note('已删除并移入回收站：' + (b.title || b.novelDir))
+    if (S.novelDir === b.novelDir) { S.novelDir = ''; try { localStorage.removeItem('xiaoyu.novelDir') } catch (e) {} }
+    S.shelf = null; S.bookTrash = null; S.data = null
+    boot()
+  }
+  function bindBookDelete() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-del]'), function (btn) {
+      if (btn.__delBound) return
+      btn.__delBound = true
+      btn.addEventListener('click', function () {
+        var idx = Number(btn.getAttribute('data-del'))
+        var b = (S.shelf && S.shelf.books || [])[idx]
+        if (!b) return
+        note('读取书目信息…')
+        get('book-info', { path: S.ws || '', novel: b.novelDir }).then(function (d) {
+          var info = (d && d.book) || {}
+          var kb = Math.max(1, Math.round((info.bytes || 0) / 1024))
+          askModal('删除《' + (b.title || b.novelDir) + '》？\n' + (info.chapters || 0) + ' 章 · ' + (info.files || 0) + ' 个文件 · ' + kb + ' KB' +
+            (info.hasGit ? '（含 git 历史）' : '') + '\n' + b.novelDir + '\n\n整本书移入工作区回收站，之后可在「回收站」里恢复或彻底删除。', function () {
+            note('删除中…')
+            postJson('book-delete', { path: S.ws || '', novel: b.novelDir, mode: 'trash' }).then(function () { afterBookGone(b) })
+              .catch(function (e) { note('删除失败：' + ((e && e.message) || e)) })
+          }, '删除（进回收站）')
+        }).catch(function (e) { note('读取失败：' + ((e && e.message) || e)) })
+      })
+    })
+    var t = $('shelfTrash')
+    if (t && !t.__delBound) {
+      t.__delBound = true
+      t.addEventListener('click', function () { if (S.bookTrash) { S.bookTrash = null; render() } else loadBookTrash() })
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('[data-restore]'), function (btn) {
+      if (btn.__delBound) return
+      btn.__delBound = true
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-restore')
+        confirmAct('把这本书放回原位置？', function () {
+          postJson('book-restore', { path: S.ws || '', id: id }).then(function (r) { note('已恢复到：' + (r.novelDir || '')); S.shelf = null; loadBookTrash(); boot() })
+            .catch(function (e) { note('恢复失败：' + ((e && e.message) || e)) })
+        }, '恢复')
+      })
+    })
+    Array.prototype.forEach.call(document.querySelectorAll('[data-purge]'), function (btn) {
+      if (btn.__delBound) return
+      btn.__delBound = true
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-purge')
+        var it = ((S.bookTrash && S.bookTrash.items) || []).find(function (x) { return x.id === id }) || {}
+        askModal('彻底删除回收站里的《' + (it.title || it.name || '') + '》？\n此操作不可恢复。', function () {
+          postJson('book-trash-purge', { path: S.ws || '', id: id, confirm: true }).then(function () { note('已彻底删除'); loadBookTrash() })
+            .catch(function (e) { note('删除失败：' + ((e && e.message) || e)) })
+        }, '彻底删除')
+      })
+    })
+  }
+
+  // 3.58.2 错误页专用：只绑定书库的「扫描 / 选书」按钮，不牵扯其它卡片
+  function bindShelfOnly() {
+    bindBookDelete()
+    function scan(depth) {
+      note('扫描中…')
+      get('book-scan', { path: S.ws || '', depth: depth }).then(function (d) {
+        S.shelf = d || {}; S.shelfErr = d && d.ok === false ? d.error : ''; render()
+      }).catch(function (e) { S.shelfErr = String((e && e.message) || e); render() })
+    }
+    var a = $('shelfScan')
+    if (a) a.addEventListener('click', function () { scan(2) })
+    var b = $('shelfScanDeep')
+    if (b) b.addEventListener('click', function () { scan(3) })
+    Array.prototype.forEach.call(document.querySelectorAll('[data-book]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var idx = Number(btn.getAttribute('data-book'))
+        var bk = (S.shelf && S.shelf.books || [])[idx]
+        if (!bk) return
+        S.novelDir = bk.novelDir
+        try { localStorage.setItem('xiaoyu.novelDir', bk.novelDir) } catch (e) {}
+        S.data = null; S.dataErr = ''
+        note('已切换到：' + (bk.title || bk.novelDir))
+        render()
+        try { loadState() } catch (e) {}
+      })
+    })
+  }
+
   function bindForeshadowAndStyle() {
+    bindBookDelete()
     function doShelfScan(depth) {
       note('扫描中…')
       get('book-scan', { path: S.ws || '', depth: depth }).then(function (d) {
@@ -3422,6 +3562,12 @@ var BUILD = '3.58.1';
       '<div class="muted">移除只是取消登记，不动磁盘文件。</div></div>';
     out += '<div class="card"><h3>插件自更新</h3><div class="btnrow"><button type="button" id="btnSelfUpd" class="sm warn">检查并自更新插件</button></div>' +
       '<div class="muted">从 GitHub 拉最新版装进 DSH，更新后需要重启 Web 进程生效。</div></div>';
+    // 【OPTIMIZE】体验：配置备份/还原 + 性能报告（路由 config-backup / config-restore / perf-report）。
+    out += '<div class="card"><h3>配置备份与还原</h3><div class="btnrow"><button type="button" id="btnCfgBackup" class="sm">备份配置</button>' +
+      '<button type="button" id="btnCfgRestore" class="sm warn">还原配置</button>' +
+      '<button type="button" id="btnPerf" class="sm">性能报告</button>' +
+      '<input type="file" id="cfgFile" accept="application/json,.json" style="display:none"></div>' +
+      '<div class="muted">备份 DSH home 里的插件文件与各书配置/设定/账本（不含正文、不含任何凭据）。还原前逐个文件先留 .bak-config-时间戳；路径不在当前 DSH home / 已登记工作区内的文件会跳过。</div></div>';
     out += '<div class="card"><h3>连接信息</h3>' + rows([
       ['工作区', S.ws], ['页面构建', BUILD], ['接口前缀', API]
     ]) + '</div>';
@@ -3717,6 +3863,64 @@ var BUILD = '3.58.1';
     });
     var su = $('btnSelfUpd');
     if (su) su.addEventListener('click', function () { doSelfUpdate(note); });
+    // 【OPTIMIZE】体验：配置备份 / 还原 / 性能报告的交互。
+    var cb = $('btnCfgBackup');
+    if (cb) cb.addEventListener('click', function () {
+      upmsg('正在导出配置备份…');
+      fetch(API + 'config-backup').then(function (r) { return r.blob(); }).then(function (blob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'xiaoyu-config-' + new Date().toISOString().slice(0, 10) + '.json';
+        document.body.appendChild(a); a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        upmsg('配置备份已下载');
+      }).catch(function (e) { upmsg('备份失败：' + ((e && e.message) || e)); });
+    });
+    var cr = $('btnCfgRestore'), cf = $('cfgFile');
+    if (cr && cf) {
+      cr.addEventListener('click', function () { cf.value = ''; cf.click(); });
+      cf.addEventListener('change', function () {
+        var f = cf.files && cf.files[0];
+        if (!f) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          var backup = null;
+          try { backup = JSON.parse(String(reader.result)); } catch (e) { upmsg('不是合法的 JSON 备份文件'); return; }
+          askModal('用「' + f.name + '」还原配置？\n每个被覆盖的文件先留 .bak-config-时间戳备份；DSH patch 层与其他插件的配置不动。', function () {
+            upmsg('正在还原…');
+            fetch(API + 'config-restore', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backup: backup }) })
+              .then(function (r) { return r.json(); }).then(function (d) {
+                var skipped = (d && d.skipped && d.skipped.length) || 0;
+                var written = (d && d.written && d.written.length) || 0;
+                if (!d || !d.ok) { upmsg('还原未完成：' + ((d && d.error) || '部分文件被跳过') + '（已写 ' + written + ' 个，跳过 ' + skipped + ' 个；原因见 DSH 调试面板日志或改用 CLI）'); return; }
+                upmsg('已还原 ' + written + ' 个文件' + (skipped ? '，跳过 ' + skipped + ' 个' : '') + '。DSH home 层文件下次启动生效。');
+                setTimeout(function () { location.reload(); }, 1800);
+              }).catch(function (e) { upmsg('还原失败：' + ((e && e.message) || e)); });
+          }, '还原');
+        };
+        reader.readAsText(f);
+      });
+    }
+    var pf = $('btnPerf');
+    if (pf) pf.addEventListener('click', function () {
+      get('perf-report').then(function (d) {
+        var p = d.perf || {};
+        var t = p.totals || {};
+        var pct = function (v) { return v == null ? '-' : Math.round(v * 100) + '%'; };
+        var rows = (p.routes || []).slice(0, 12).map(function (r) {
+          return '<tr><td>' + esc(r.route) + '</td><td>' + r.calls + '</td><td>' + pct(r.successRate) + '</td><td>' + r.avgMs + 'ms</td><td>' + r.p95Ms + 'ms</td></tr>';
+        }).join('');
+        var c = d.caches || {};
+        upmsgHtml('<div style="text-align:left;font-size:12px;max-height:46vh;overflow:auto;white-space:normal">' +
+          '<b>性能报告</b>（自插件启动 ' + Math.round((p.uptimeMs || 0) / 60000) + ' 分钟）<br>' +
+          '请求 ' + (t.calls || 0) + ' 次，成功率 ' + pct(t.successRate) + '，平均 ' + (t.avgMs || 0) + 'ms，p95 ' + (t.p95Ms || 0) + 'ms<br>' +
+          '缓存命中：上下文 ' + ((c.context && c.context.hits) || 0) + ' / 重计算 ' + ((c.result && c.result.hits) || 0) + ' / 读盘 ' + ((c.read && c.read.hits) || 0) + '<br>' +
+          'token：' + (p.tokens && p.tokens.applicable ? (p.tokens.input + ' 入 / ' + p.tokens.output + ' 出') : '本插件不直接调用模型，由 DSH agent 侧消耗') + '<br>' +
+          '<table style="margin-top:6px;border-collapse:collapse"><tr><th>路由</th><th>调用</th><th>成功率</th><th>平均</th><th>p95</th></tr>' + rows + '</table>' +
+          ((p.errors && p.errors.length) ? '<div style="color:#e8a">最近错误 ' + p.errors.length + ' 条，详见 DSH 调试面板日志</div>' : '') +
+          '</div>');
+      }).catch(function (e) { upmsg('性能报告读取失败：' + ((e && e.message) || e)); });
+    });
   }
 
   /* ── 版本（git + 章节快照） ── */
@@ -4208,6 +4412,12 @@ var BUILD = '3.58.1';
         if (bar) bar.appendChild(bn);
       }
       if (bn) {
+        bn.style.cursor = 'pointer'
+        bn.title = (S.novelDir || '') + '（点击回概览选书）'
+        if (!bn._bound) {
+          bn._bound = true
+          bn.addEventListener('click', function () { S.tab = 'overview'; render() })
+        }
         if (S.novelDir) {
           bn.textContent = '当前书：' + S.novelDir.split(/[\\/]/).pop()
           bn.title = S.novelDir
@@ -4222,8 +4432,22 @@ var BUILD = '3.58.1';
     } catch (e) {}
     var v = $('view');
     if (S.err && !S.reader && !S.genEd) {
-      v.innerHTML = '<div class="err">读取失败：' + esc(S.err) +
-        '<div class="muted" style="margin-top:6px">点顶栏「刷新」重试。</div></div>';
+      // 3.58.2 **打破死锁**：以前没选书 → 后端 422 → 整页只显示错误 → 看不到书库 → 永远选不了。
+      // 现在错误页里强制带上书库卡，用户能直接在这里选书。
+      var errHtml = '<div class="err">' + esc(S.err) +
+        '<div class="muted" style="margin-top:6px">点顶栏「刷新」重试；或者直接从下面的书库点一本。</div></div>';
+      var shelfHtml = '';
+      try { shelfHtml = vBookShelf() } catch (e) {}
+      v.innerHTML = errHtml + shelfHtml;
+      decorateCards();
+      try { bindForeshadowAndStyle() } catch (e) {}
+      try { bindShelfOnly() } catch (e) {}
+      // 书库还没扫过就自动扫一次，免得列表空着让人更找不到
+      if (!(S.shelf && S.shelf.books && S.shelf.books.length) && S.ws) {
+        get('book-scan', { path: S.ws, depth: 2 }).then(function (d) {
+          S.shelf = d || {}; render()
+        }).catch(function () {})
+      }
       return;
     }
     if (!S.data) { v.innerHTML = '<div class="note">正在读取…</div>'; return; }
@@ -4535,6 +4759,12 @@ var BUILD = '3.58.1';
         if (!cached) { S.data = null; S.err = (d && d.error) || '状态快照为空'; }
       } else {
         S.data = d;
+        // 3.58.5 后端是"当前书"的唯一真相：它说现在是哪本，前端就认哪本。
+        // 不再依赖 iframe 的 localStorage（刷新/重启会丢，导致反复"没选书"）。
+        if (d.novelDir && d.novelDir !== S.novelDir) {
+          S.novelDir = d.novelDir
+          try { localStorage.setItem('xiaoyu.novelDir', d.novelDir) } catch (e) {}
+        }
         cacheSet(ck, d);
       }
       render();

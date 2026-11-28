@@ -304,6 +304,58 @@ XIAOYU_GH_MIRRORS=...       # 覆盖镜像链
 
 ---
 
+## 优化说明（架构 / 功能 / 体验 / 安全）
+
+> 本轮只优化既有功能，不新增 MCP 工具；所有改动在源码里带 `【OPTIMIZE】` 注释。
+
+### 模块地图（各自独立、可单独替换）
+
+| 模块 | 分类 | 作用 |
+|---|---|---|
+| `lib/perf-monitor.mjs` | 架构 | 运行状态监控：每路由调用数 / 成功率 / 分位耗时 / 慢请求 / 最近错误，`GET perf-report` 出报告 |
+| `lib/job-core.mjs` | 功能 | 长任务：进度、分段、让出事件循环、暂停 / 恢复 / 取消 |
+| `lib/context-cache.mjs` | 架构 | 上下文缓存（TTL 3600s）：后端可替换——harness-cache 预留适配点 → `node:sqlite` → JSON 文件 → 内存 |
+| `lib/context-compress.mjs` | 功能 | 上下文压缩：长文按段 / 按节压缩并标注省略量，写作卡按节分配预算 |
+| `lib/ledger-guard.mjs` + `lib/ledger-check.mjs` | 功能 | 台账防污染：规则层 + 磁盘事实层；面板保存闸、check、agent 守卫三处共用 |
+| `lib/log-core.mjs` + `lib/error-core.mjs` | 体验 | 日志分级 / 脱敏 / 长堆栈摘要；Agent 可读错误负载 `{ ok:false, error, code, status, retryable, hint }` |
+| `lib/schema-core.mjs` | 体验 | 轻量 schema 校验与响应形状自检（`{ ok, error }` 契约） |
+| `lib/config-backup.mjs` + `lib/route-manifest.mjs` | 体验 | 全量配置备份 / 还原；路由清单（工具描述与参数说明） |
+| `lib/update-verify.mjs` | 安全 | 自更新完整性校验：解包结果逐文件对照 GitHub 官方 git tree 的 blob 哈希 |
+
+### 安装与生效
+
+- 改动已原地落在 DSH 加载的插件目录，**重启 DSH**（或「禁用 → 启用」）即生效。
+- 首次启动安装器会把新版守卫 `guard.mjs` 复制到 `<home>/.agent-presets/xiaoyu-novel/`，并在旁边写一个 `.plugin-root` 指针文件——**agent 写账后校验**靠这个指针找到校验模块；没有指针时守卫静默跳过校验，不影响工具执行。
+
+### 怎么用
+
+- **面板 → 设置区**：「备份配置」导出 JSON（DSH home 插件文件 + 各书配置 / 设定 / 账本，不含正文、不含凭据）；「还原配置」选文件后逐个文件先留 `.bak-config-<时间戳>` 再写回，不在当前 DSH home / 已登记工作区内的文件会被跳过并列出原因；「性能报告」看路由耗时、成功率与缓存命中。
+- **长任务**：全书替换 `POST replace` 带 `"async": true` 时转后台分段执行并立即返回 job；`GET job-status?id=` 查进度，`POST job-pause / job-resume / job-cancel` 控制。不带 `async` 走原同步路径，面板行为不变。
+- **CLI**：`check` 新增台账防污染（引用不存在的章 / 未来章、关系指向没有卡的角色、重复 id 报 error；缺字段 / 枚举 / 长度报 warn）与合规硬禁词；`brief` / `handoff` 超长自动按节压缩并标注；任何文件 / 目录参数可写成 `@` 开头（对话里 @ 引用出来的路径原样粘贴）。
+- **删除整本书**：面板「书库」每行有「删除」。默认把整本书目录移入 `<工作区>/.xiaoyu-book-trash/`（同卷原子移动，可恢复），书库卡片的「回收站」里可恢复或彻底删除（二次确认）；接口 `POST book-delete`（`mode: 'purge'` 彻底删除需 `confirm_name` 等于书目录名）、`book-info` / `book-trash` / `book-restore` / `book-trash-purge`。围栏：书目录必须是已登记工作区内的子目录（不能是工作区根本身）、必须是真书、不能是符号链接；回收站最多留 5 本，超量自动清最旧。
+- **工具清单**：`GET /api/xiaoyu-novel/routes` 一次给出常用路由的描述与参数说明。
+
+### 环境变量
+
+| 变量 | 作用 | 缺省 |
+|---|---|---|
+| `XIAOYU_LOG_LEVEL` | 日志级别 `debug / info / warn / error` | `info` |
+| `XIAOYU_COMPRESS` | `0` 关闭 brief / handoff / 交接卡的上下文压缩 | 开 |
+| `XIAOYU_COMPLIANCE_GATE` | `0` 关闭「硬禁词章不得定稿」门禁 | 开 |
+
+### 调试与排障
+
+- 日志在 **DSH 调试面板**按级别过滤：4xx 入参类错误是 info（只有 message），5xx 才是 error 且带裁剪过的堆栈；日志里的 token / cookie / Authorization 一律脱敏。
+- `curl -s http://127.0.0.1:15172/api/xiaoyu-novel/perf-report` 看哪个路由慢、哪个路由常失败（`perf.errors` 是最近错误表）。
+- `node --test test/*.test.mjs` 跑全量测试（本轮新增 15 个测试文件）。
+
+### 已知边界（DSH 环境限制，插件内无法根治）
+
+- **`harness-cache` 在本机不存在**（已装插件与 DSH 检出里都没有同名插件）：缓存模块预留了探测适配点，当前实际落的是 `node:sqlite`（Node < 22.5 或宿主禁用时自动降级 JSON 文件 → 内存）。
+- **本插件不直接调用模型**（创作由 DSH agent 完成），所以性能报告的 token 一栏标为「不适用」并写明原因；只预留了记录接口。
+- **守卫是 `tools/post-execute`（执行后判定）**：写账后校验只能「提示修正」，不能在写入前拦截——改成执行前拦截需要宿主提供 pre-execute 钩子，本轮未在宿主里核实到该事件名，不敢臆造。
+- 长任务只在进程内存活：进程重启，未完成的任务即丢（面板会提示「任务不存在或已过期」）。
+
 ## 名字与致谢
 
 ### 名字

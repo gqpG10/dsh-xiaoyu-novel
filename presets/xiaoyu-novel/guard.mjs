@@ -18,6 +18,9 @@
 // 所有计数在用户发新消息时清零。
 
 import { randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 export const name = "xiaoyu-novel-guard"
 
@@ -82,6 +85,16 @@ function argsBrief(args) {
   return parts.join(" ")
 }
 
+/** 回放开头：按段落边界截到 max 字，不截半段；截了在末尾标注省略了多少字。 */
+function replayHead(text, max) {
+  const s = String(text ?? "")
+  if (s.length <= max) return s
+  const cut = s.slice(0, max)
+  const at = cut.lastIndexOf("\n\n")
+  const head = at > max * 0.5 ? cut.slice(0, at) : cut
+  return head + "\n…（前面回放 " + head.length + " 字，后续 " + (s.length - head.length) + " 字已在更早消息里）…"
+}
+
 export function apply(ctx, config = {}) {
   const blockAt = positiveInt(config.blockAt, 4)
   const softAt = positiveInt(config.softAt, 25)
@@ -106,8 +119,8 @@ export function apply(ctx, config = {}) {
     if (s.recent.length > ledgerSize) s.recent.splice(0, s.recent.length - ledgerSize)
   }
 
-  ctx.on("tools/post-execute", async (exec, result, next) => {
-    const downstream = await next()
+  /** 执行后的判定（同步纯逻辑）：入参怪异（循环引用/BigInt）时由外层兜成原样放行。 */
+  function guardAfter(exec, result, downstream) {
     if (!exec || !exec.agent) return downstream
     const s = stateOf(exec.agent)
     const toolName = String(exec.name ?? "")
@@ -126,12 +139,17 @@ export function apply(ctx, config = {}) {
       const cached = s.cache.get(key)
       if (cached !== undefined && s.count < blockAt) {
         remember(s, toolName, args, 0)
+        // 【OPTIMIZE】功能：上下文压缩——回放不再整份重发。同参数第 2 次起，上一次的全文
+        // 已经在上下文里，再原样回放等于把同一份大文件又塞一遍 token；超过 1500 字的
+        // 结果只回放开头 + 一句说明（全文在更早的消息里，信息不丢）。
+        const full = cached.map((b) => (b !== null && typeof b === "object" && typeof b.text === "string" ? b.text : "")).join("\n")
+        const head = replayHead(full, 1500)
+        const note = full.length > 1500
+          ? "\n[xiaoyu-novel-guard] 同参数第 " + s.count + " 次调用：未重新执行。上次结果共 " + full.length + " 字，完整内容已在更早的消息里，这里只回放开头。如果需要新信息请换参数；要定位细节用 xiaoyu-novel find <关键词>。"
+          : "\n[xiaoyu-novel-guard] 同参数第 " + s.count + " 次调用：未重新执行，上面是上一次的结果（未变）。如果需要新信息请换参数。"
         return {
           kind: "accept",
-          content: [
-            ...cached,
-            { type: "text", text: "\n[xiaoyu-novel-guard] 同参数第 " + s.count + " 次调用：未重新执行，上面是上一次的结果（未变）。如果需要新信息请换参数。" },
-          ],
+          content: [...(full.length > 1500 ? [{ type: "text", text: head }] : cached), { type: "text", text: note }],
         }
       }
       if (s.count >= blockAt) {
@@ -214,7 +232,67 @@ export function apply(ctx, config = {}) {
       return merge(downstream)
     }
     return downstream
+  }
+
+  ctx.on("tools/post-execute", async (exec, result, next) => {
+    const downstream = await next()
+    let decided
+    try {
+      decided = guardAfter(exec, result, downstream)
+    } catch {
+      // 3.58.6 FIX：守卫自身出错（canonical 遇循环引用/BigInt 等）绝不把一次
+      // 成功的工具执行变成异常——原样放行。
+      return downstream
+    }
+    // 写账后校验：只在被写目标是六本账之一时才跑，且绝不让校验失败影响执行结果。
+    try {
+      const target = ledgerTargetOf(String(exec?.name ?? ""), exec?.arguments ?? null)
+      if (target === null || decided === null || typeof decided !== "object") return decided
+      const check = await loadLedgerChecker()
+      if (check === null) return decided
+      const problems = check(path.dirname(target)).filter((p) => p.level === "error")
+      if (problems.length === 0) return decided
+      const lines = problems.slice(0, 3).map((p) => "· " + p.file + "：" + p.message)
+      const more = problems.length > 3 ? "\n（等共 " + problems.length + " 处）" : ""
+      const heads = problems.map((p) => p.file)
+      return {
+        ...decided,
+        additionalContexts: [
+          ...(Array.isArray(decided.additionalContexts) ? decided.additionalContexts : []),
+          notice("[xiaoyu-novel-guard] 台账校验：你刚写入的 " + [...new Set(heads)].join("、") + " 有问题，请立刻修正（引用的章必须真实存在且已写到，关系的 a/b 必须是已有角色卡的 slug，伏笔 id 不重复）：\n" + lines.join("\n") + more, "台账校验"),
+        ],
+      }
+    } catch {
+      return decided
+    }
   })
+
+  // ── 【OPTIMIZE】功能：写账后校验（台账防污染的 agent 侧检查点）────────────────
+  // 面板保存账本有 422 闸，但设定管理员是用 write/edit 直接改文件的，绕过了面板。
+  // 这里在工具执行后（tools/post-execute）复查被写的账本：引用了不存在的章/未来章、
+  // 关系指向没有卡的角色、重复 id……立即回一条提示让它就地改正。本文件会被逐字节
+  // 复制到 <home>/.agent-presets/xiaoyu-novel/，所以不能相对 import 本包——靠安装器
+  // 写在旁边的 .plugin-root 指针动态加载 lib/ledger-check.mjs；指针缺失/加载失败就
+  // 静默跳过（守卫绝不能弄死工具执行）。
+  const LEDGER_TARGET = /[\\/](memories|timeline|foreshadows|clue-board|relations|character-states)\.yml$/
+  let ledgerChecker = null
+  async function loadLedgerChecker() {
+    if (ledgerChecker !== null) return ledgerChecker
+    try {
+      const here = path.dirname(fileURLToPath(import.meta.url))
+      const root = readFileSync(path.join(here, ".plugin-root"), "utf8").trim()
+      if (root === "") return null
+      const mod = await import(pathToFileURL(path.join(root, "lib", "ledger-check.mjs")).href)
+      if (mod !== null && typeof mod.ledgerGuardProblems === "function") ledgerChecker = mod.ledgerGuardProblems
+    } catch { ledgerChecker = null }
+    return ledgerChecker
+  }
+  function ledgerTargetOf(toolName, args) {
+    if (toolName !== "write" && toolName !== "edit") return null
+    const raw = args !== null && typeof args === "object" ? (args.path ?? args.file_path ?? args.file) : null
+    if (typeof raw !== "string" || !LEDGER_TARGET.test(raw)) return null
+    return raw
+  }
 
   // 用户发话＝重新开局：预算、台账、缓存全部清零。
   ctx.on("agent/pre-step", ({ agent, messages }, next) => {

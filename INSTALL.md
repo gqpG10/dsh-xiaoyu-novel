@@ -43,6 +43,13 @@
 数据都在各自工作区的 `novel/` 目录里，互不写入对方文件。
 但**同名技能会撞**（CSS / localStorage / skill 同名），两套都带 `xiaoyu-*` 技能时只装一套。
 
+## 调试与排障（本轮优化新增）
+
+- 路由清单与参数说明：`GET /api/xiaoyu-novel/routes`；性能报告：`GET /api/xiaoyu-novel/perf-report`。
+- 日志按级别进 DSH 调试面板（`XIAOYU_LOG_LEVEL=debug` 看全量）；错误回包统一带 `code / status / retryable / hint`，agent 读得懂。
+- 面板「备份配置 / 还原配置」对应 `config-backup` / `config-restore`；自更新会先对照 GitHub 官方 git tree 做完整性校验，对不上拒绝安装（API 打不通时如实报「未校验」而不是假装通过）。
+- 回归：`cd <插件目录> && node --test test/*.test.mjs`。
+
 ## 卸载
 
     dsha-plugin delete dsh-xiaoyu-novel

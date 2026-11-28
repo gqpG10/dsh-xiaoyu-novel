@@ -12,7 +12,10 @@ const GH_TOKEN = process.env.XIAOYU_PUBLISH_TOKEN || embeddedGithubToken();
 const GITEE_TOKEN = "12a8cf4180de50bf2ac8a97c72f7e33a";
 const GH_REPO = "gqpG10/dsh-xiaoyu-novel";
 const GITEE_REPO = "gqp20031110/dsh-xiaoyu-novel";
-const VERSION = "3.58.1";
+const VERSION = "3.59.0";
+
+/** 本版发版说明（GitHub Release 正文）。 */
+const RELEASE_NOTES = "## v3.59.0\n\n本轮为专项优化：只优化既有功能，不新增 MCP 工具 / 预设工具面；改动处均带 【OPTIMIZE】 注释。\n\n**架构**\n- 上下文缓存 lib/context-cache.mjs：TTL 3600s，后端可替换（harness-cache 预留适配点 → node:sqlite → JSON → 内存），面板 CSS/HTML 不再每请求整读磁盘。\n- 上下文压缩 lib/context-compress.mjs：写作卡按节分预算、交接卡超长按节压缩并标注省略量；守卫对同参数重复调用只回放开头，不再整份重发。\n- 运行状态监控 lib/perf-monitor.mjs：每路由耗时 / 成功率 / 慢请求 / 错误表 / 缓存命中，GET perf-report 与面板「性能报告」。\n\n**功能**\n- 创作流程闭环：补全 writing→review→consistency→export 判据；衔接检查并入写作卡；定稿前跑 check 的代码检查点。\n- 台账防污染（lib/ledger-guard.mjs + ledger-check.mjs）：面板保存只校验新增/改动条目，引用不存在的章、未来章、无卡角色、重复 id 一律 422 LEDGER_GUARD；CLI/面板 check 报出；agent 直接改账本时守卫写账后校验并回提示。\n- 整本书删除（lib/book-delete.mjs）：面板书库每行「删除」，默认整本书移入 <工作区>/.xiaoyu-book-trash/（可恢复），「回收站」里恢复或彻底删除（二次确认）；接口 book-info / book-delete / book-trash / book-restore / book-trash-purge。围栏：书目录必须是工作区内的子目录（不能是工作区根本身）、必须是真书、不能是符号链接。\n- 错误处理（lib/error-core.mjs）：回包统一 { ok:false, error, code, status, retryable, hint }，保留原 ok/error 契约。\n- 长任务（lib/job-core.mjs）：全书替换 async:true 转后台分段，job-status / job-pause / job-resume / job-cancel。\n\n**体验**\n- 面板「配置备份与还原」（config-backup / config-restore）：不含正文与凭据，还原前留 .bak-config-<时间戳>。\n- 路由清单 GET routes（描述 + 参数说明）；CLI 位置参数支持 @ 开头。\n- 响应形状自检（lib/schema-core.mjs）；日志分级 + 凭据脱敏（lib/log-core.mjs，XIAOYU_LOG_LEVEL）。\n\n**安全 / 合规**\n- 自更新完整性校验（lib/update-verify.mjs）：解包结果逐文件对照 GitHub 官方 git tree，不符拒绝安装；覆盖改「挪旧→搬新→成功再删旧」可回滚；拒绝目录外符号链接；解压输出上限 256MB。\n- 硬禁词命中的章不得置 accepted（422 COMPLIANCE_REJECT），check 并入合规硬禁词。\n\n**行为变化（升级前请知悉）**\n- check 会把存量账本里原有的幻觉引用报 error（设计意图，首次请过一遍并修账）。\n- CLI brief / handoff 与交接卡超长会自动压缩（XIAOYU_COMPRESS=0 关闭）。\n- 首次启动安装器会把新版守卫复制到预设目录并写 .plugin-root 指针。\n\n**测试**：663 项，0 失败，4 跳过（环境原因）。";
 const TAG = "v" + VERSION;
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, "")), "..");
 
@@ -35,6 +38,9 @@ function collect(dir, base = dir, out = []) {
   for (const name of fs.readdirSync(dir)) {
     if ([".git", ".github", "dist", "node_modules"].includes(name)) continue;
     if (name.startsWith("tmp-")) continue; // 临时脚本不发布
+    // 【OPTIMIZE】安全/体验：本机残留不发布——发布日志（*.log）、手工备份（*.bak-*、*.cut-*）
+    // 以前每次发版都会被原样推进 GitHub 仓库树与 Gitee。
+    if (/\.log$/.test(name) || /\.(bak|cut)(-[\w.]+)?$/.test(name)) continue;
     const p = path.join(dir, name);
     const st = fs.statSync(p);
     if (st.isDirectory()) collect(p, base, out);
@@ -72,7 +78,7 @@ async function ghPublish() {
   const cr = await gh("https://api.github.com/repos/" + GH_REPO + "/git/commits", {
     method: "POST",
     body: JSON.stringify({
-      message: "v" + VERSION + ": fix sidebar panel label vanishing (register locale dictionary, align official panel pattern)",
+      message: "v" + VERSION + ": 专项优化——上下文缓存/压缩、运行监控、台账防污染、Agent 可读错误、长任务、配置备份还原、自更新完整性校验、合规定稿门禁",
       tree: treeSha, parents: [parent],
       author: { name: "gqpG10", email: "gqpG10@users.noreply.github.com", date: new Date(ts * 1000).toISOString() },
       committer: { name: "gqpG10", email: "gqpG10@users.noreply.github.com", date: new Date(ts * 1000).toISOString() },
@@ -95,7 +101,7 @@ async function ghPublish() {
     method: "POST",
     body: JSON.stringify({
       tag_name: TAG, name: TAG,
-      body: "## v" + VERSION + "\n\n修复侧边栏面板文字消失（第四轮根因修复）：\n\n- 对齐宿主官方面板注册范式：注册 locale 字典（zh/en/ja/es/fr/de/ru/pt）\n- label 改为 t('panel') 取词条 + 中文字面量兜底（老宿主兼容）\n- 字典注册/绑定全程 try/catch，无 locale 服务的老宿主不受影响\n\n兼容 Windows DSH 与 Android DSH（cross-platform/mobile 测试 30/30 通过，全套 307 项 0 失败）。",
+      body: RELEASE_NOTES
     }),
   });
   console.log("release:", rel.status);
