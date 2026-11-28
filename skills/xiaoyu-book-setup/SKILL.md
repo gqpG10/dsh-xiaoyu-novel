@@ -33,7 +33,7 @@ description: （小鱼创作台·开书与连载）开书九件套（概览/章�
 | 5 | 关系 | `novel/relations.yml` | ≥2 条，a/b 用角色卡 slug，intensity 1-5 | 设定管理员 |
 | 6 | 时间线 | `novel/timeline.yml` | ≥2 条开篇前史，year 可排序 | 设定管理员 |
 | 7 | 设定 | `novel/world/*.md` | ≥2 条：金手指规则（能力/代价/边界）、对抗格局；每条有正文而非只 frontmatter | 设定管理员 |
-| 8 | 写作风格 | `novel/style.md` | 语言档位（大白话/文白/古风）+ 禁忌 + 节奏约定，正文 ≥200 字 | 主编 |
+| 8 | 写作风格 | `novel/style.md` | 语言档位（以 templates/novel/style-presets/ 为准，默认大白话）+ 禁忌 + 节奏约定，正文 ≥200 字 | 主编 |
 | 9 | 索引板 | `novel/index.yml` | 建章后重建，章节数与 chapters/ 一致 | 设定管理员 |
 
 外加两个**写作期才需要**的账：`volumes.yml`（outline 阶段必须）、`memories.yml` + `clue-board.yml`（写够一卷后必须有内容）。

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
@@ -121,13 +122,18 @@ test('台账防污染：面板保存引用不存在章的条目 → 422 LEDGER_G
     const h = await captureHandler(ws)
     const base = '/api/xiaoyu-novel/file-save?path=' + enc(ws) + '&novel=' + enc(book)
     const bad = '- category: event\n  content: 开篇\n  source_chapter: v01-c001\n- category: event\n  content: 幻觉\n  source_chapter: v01-c009\n'
-    const blocked = await call(h, 'POST', base, { path: ws, rel: 'memories.yml', text: bad })
+    const sha = () => createHash('sha256').update(readFileSync(path.join(book, 'memories.yml'))).digest('hex')
+    // 3.59.x F4：覆写已有文件不带 base_hash → 428（路由层强制冲突检测）
+    const noHash = await call(h, 'POST', base, { path: ws, rel: 'memories.yml', text: bad })
+    assert.equal(noHash.status, 428, noHash.text)
+    assert.equal(noHash.json.code, 'BASE_HASH_REQUIRED')
+    const blocked = await call(h, 'POST', base, { path: ws, rel: 'memories.yml', text: bad, base_hash: sha() })
     assert.equal(blocked.status, 422, blocked.text)
     assert.equal(blocked.json.code, 'LEDGER_GUARD')
     assert.match(blocked.json.error, /v01-c009/)
     assert.doesNotMatch(readFileSync(path.join(book, 'memories.yml'), 'utf8'), /幻觉/, '被拦下就不落盘')
     const ok = '- category: event\n  content: 开篇\n  source_chapter: v01-c001\n- category: event\n  content: 第二章\n  source_chapter: v01-c002\n'
-    const saved = await call(h, 'POST', base, { path: ws, rel: 'memories.yml', text: ok })
+    const saved = await call(h, 'POST', base, { path: ws, rel: 'memories.yml', text: ok, base_hash: sha() })
     assert.equal(saved.status, 200, saved.text)
     // check 报出幻觉类问题（error）
     writeFileSync(path.join(book, 'memories.yml'), bad, 'utf8')

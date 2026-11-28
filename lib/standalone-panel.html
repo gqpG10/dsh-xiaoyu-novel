@@ -891,8 +891,10 @@ var BUILD = '3.58.5';
       var g = S.gates.gates[f];
       if (g && g.ok && g.human < S.gates.passMark) rows.push({ t: '门禁', txt: f + ' 人味 ' + g.human + '（及格线 ' + S.gates.passMark + '）', act: 'open:' + f });
     });
+    // 3.59.x：每条体检问题都保留原条目，行里多一个「让 AI 重写」——定位到片段、生成定点
+    // 指令并整条交给小鱼（复制后粘贴到对话即可），回写走 ai-rewrite-apply 受控闸。
     ((S.check && S.check.problems) || []).forEach(function (p) {
-      rows.push({ t: p.level === 'error' ? '错误' : '警告', txt: (p.file ? p.file + '：' : '') + (p.message || ''), act: '' });
+      rows.push({ t: p.level === 'error' ? '错误' : '警告', txt: (p.file ? p.file + '：' : '') + (p.message || ''), act: '', problem: p });
     });
     /* 伏笔到期（3.11.0）：活跃伏笔的预期回收章已到/已过，自动进待办。 */
     (function () {
@@ -917,16 +919,59 @@ var BUILD = '3.58.5';
         '<span class="pill ' + (r.t === '错误' || r.t === '门禁' ? 'bad' : 'mid') + '">' + r.t + '</span>' +
         '<span class="v">' + esc(r.txt) + '</span>' +
         (r.act.indexOf('open:') === 0 ? ' <button type="button" class="sm todoOpen" data-file="' + esc(r.act.slice(5)) + '">去处理</button>' : '') +
+        (r.problem ? ' <button type="button" class="sm pri todoRewrite" data-i="' + rows.indexOf(r) + '">让 AI 重写</button>' : '') +
         '</div>';
     }).join('');
     return '<div class="card"><h3>待办 <span class="badge">' + rows.length + ' 项 · 勾选即记已处理</span>' +
       ' <button type="button" id="todoAll" class="sm">' + (allDone() ? '全不选' : '全选') + '</button>' +
       ' <button type="button" id="todoClear" class="sm" style="margin-left:auto">清除已完成</button></h3>' +
       '<div class="btnrow"><button type="button" id="todoAICopy" class="sm pri">交给小鱼处理（复制任务清单）</button>' +
-      '<span class="muted">把未勾选的待办打包成指令，粘贴到 DSH 对话发给小鱼</span></div>' +
+      '<span class="muted">把未勾选的待办打包成指令，粘贴到 DSH 对话发给小鱼；单条问题用「让 AI 重写」</span></div>' +
+      (S.rwPlan ? '<div style="margin:8px 0;padding:8px;border:1px solid #6f5c2a;border-radius:6px">' +
+        '<div style="font-size:12px;margin-bottom:4px">待回写：<b>' + esc(S.rwPlan.rel) + '</b>（片段 ' + esc(String(S.rwPlan.snippet || '').slice(0, 80)) + '…）</div>' +
+        '<textarea id="rwText" rows="4" style="width:100%;font-family:inherit;font-size:12px" placeholder="把小鱼给出的改写稿（整段，不含「改写：」前缀）粘贴到这里"></textarea>' +
+        '<div class="btnrow" style="margin-top:6px"><button type="button" id="rwApply" class="sm pri">应用改写</button>' +
+        '<button type="button" id="rwCancel" class="sm">取消</button>' +
+        '<span class="muted">回写前旧文进文件回收站；原文被改过会拒绝</span></div></div>' : '') +
       (html || '<div class="muted ok">没有待办 ✓</div>') + '</div>';
   }
   function bindTodo() {
+    var rc = $('rwCancel')
+    if (rc) rc.addEventListener('click', function () { S.rwPlan = null; render() })
+    // 3.59.x「让 AI 重写」：只处理本条问题——取片段与指纹、生成定点指令、复制给小鱼。
+    Array.prototype.forEach.call(document.querySelectorAll('.todoRewrite'), function (btn) {
+      if (btn.__rwBound) return
+      btn.__rwBound = true
+      btn.addEventListener('click', function () {
+        var p = (S.todoRows || [])[Number(btn.getAttribute('data-i'))]
+        var problem = p && p.problem
+        if (!problem) return
+        note('正在定位问题片段…')
+        postJson('ai-rewrite-plan', { path: S.ws, problem: problem }).then(function (d) {
+          if (!d || !d.ok) { note('定位失败：' + ((d && d.error) || '未知')); return }
+          S.rwPlan = d
+          var prompt = d.prompt + '\n\n（回写由主编调 ai-rewrite-apply：rel=' + d.rel + '，base_hash=' + d.base_hash.slice(0, 12) + '…，start=' + d.start + '）'
+          copy(prompt).then(function (ok) {
+            note(ok ? '已复制定点重写指令（' + d.rel + '），粘贴到 DSH 对话发给小鱼；改完回面板点「应用改写」' : '复制失败')
+          })
+        }).catch(function (e) { note('定位失败：' + ((e && e.message) || e)); })
+      })
+    })
+    var rw = $('rwApply')
+    if (rw) rw.addEventListener('click', function () {
+      var plan = S.rwPlan
+      if (!plan) { note('先点某条问题的「让 AI 重写」拿到片段'); return }
+      var box = $('rwText')
+      var rewritten = box ? box.value : ''
+      if (!rewritten.trim()) { note('把改写后的片段粘贴到文本框'); return }
+      postJson('ai-rewrite-apply', { path: S.ws, rel: plan.rel, base_hash: plan.base_hash, start: plan.start, snippet: plan.snippet, rewritten: rewritten }).then(function (d) {
+        if (!d || !d.ok) { note('回写被拒：' + ((d && d.error) || '未知')); return }
+        S.rwPlan = null
+        note('已回写 ' + d.rel + '（改 ' + (d.diff.removed.length + d.diff.added.length) + ' 字），建议重跑体检确认')
+        S.check = null
+        render()
+      }).catch(function (e) { note('回写失败：' + ((e && e.message) || e)); })
+    })
     var ta = $('todoAll');
     if (ta) ta.addEventListener('click', function () {
       var rows = (S.todoRows) || [];
@@ -3566,6 +3611,7 @@ var BUILD = '3.58.5';
     out += '<div class="card"><h3>配置备份与还原</h3><div class="btnrow"><button type="button" id="btnCfgBackup" class="sm">备份配置</button>' +
       '<button type="button" id="btnCfgRestore" class="sm warn">还原配置</button>' +
       '<button type="button" id="btnPerf" class="sm">性能报告</button>' +
+      '<button type="button" id="btnCDiag" class="sm">主面板诊断</button>' +
       '<input type="file" id="cfgFile" accept="application/json,.json" style="display:none"></div>' +
       '<div class="muted">备份 DSH home 里的插件文件与各书配置/设定/账本（不含正文、不含任何凭据）。还原前逐个文件先留 .bak-config-时间戳；路径不在当前 DSH home / 已登记工作区内的文件会跳过。</div></div>';
     out += '<div class="card"><h3>连接信息</h3>' + rows([
@@ -3901,6 +3947,17 @@ var BUILD = '3.58.5';
         reader.readAsText(f);
       });
     }
+    var cd = $('btnCDiag');
+    if (cd) cd.addEventListener('click', function () {
+      get('client-diag').then(function (d) {
+        var rows = (d.recent || []).slice(0, 8).map(function (h) {
+          return '<tr><td>' + esc(h.stage) + '</td><td>' + esc(String(h.at || '').slice(11, 19)) + '</td><td>' + esc(h.entry || '') + '</td><td>' + (h.sbReady ? 'sb✓' : 'sb✗') + '</td><td>' + esc(String(h.href || '').replace(/^https?:\/\/[^/]+/, '')) + '</td></tr>';
+        }).join('');
+        upmsgHtml('<div style="text-align:left;font-size:12px;max-height:46vh;overflow:auto;white-space:normal"><b>主面板诊断</b><br>' + esc(d.hint || '') +
+          (rows ? '<table style="margin-top:6px;border-collapse:collapse"><tr><th>阶段</th><th>时间</th><th>入口</th><th>侧栏服务</th><th>页面</th></tr>' + rows + '</table>' : '') +
+          '<div class="muted" style="margin-top:6px">心跳只在插件进程内存活（重启清空）；只读，不发任何东西。</div></div>');
+      }).catch(function (e) { note('诊断读取失败：' + ((e && e.message) || e)); });
+    });
     var pf = $('btnPerf');
     if (pf) pf.addEventListener('click', function () {
       get('perf-report').then(function (d) {

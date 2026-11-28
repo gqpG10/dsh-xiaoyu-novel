@@ -45,6 +45,7 @@ import { checkSetup, setupText } from '../lib/setup-core.mjs'
 import { complianceScan } from '../lib/compliance-core.mjs'
 // 【OPTIMIZE】功能：台账防污染（check 并入）与上下文压缩（brief / handoff 控长）。
 import { ledgerGuardProblems } from '../lib/ledger-check.mjs'
+import { sixBeatProblems } from '../lib/sixbeat-check.mjs'
 import { compressText, compressWritingCard } from '../lib/context-compress.mjs'
 // 解析层与面板共用（lib/novel-parse.mjs）；parseFlatYamlArray 沿用旧名
 // parseSimpleYaml，保持本文件其余代码原样不动。STATUSES / splitParagraphs
@@ -897,6 +898,8 @@ function cmdCheck(targetArg) {
     const yamlParse = lib !== null && typeof lib.parse === 'function' ? (t) => lib.parse(t) : null
     for (const p of ledgerGuardProblems(root, { yamlParse })) result.problems.push(p)
   } catch { /* 账本校验失败不影响体检主体 */ }
+  // 六节拍完整性：beat_mode: six 时未定稿章必须有蓝图且六拍齐全。
+  try { for (const p of sixBeatProblems(root)) result.problems.push(p) } catch { /* 不影响体检主体 */ }
   result.summary.problems = result.problems.reduce((acc, p) => { acc[p.level] = (acc[p.level] || 0) + 1; return acc }, { error: 0, warn: 0 })
   result.ok = result.problems.every((p) => p.level !== 'error')
   console.log(`静态体检：${root}（只查文件规范，不调模型）`)

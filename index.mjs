@@ -138,15 +138,14 @@ import { checkFourLines, payoffDensity, loadFourLines, summarizePacing } from '.
 import { loadBlacklist, scanBlacklist, gateBlacklist } from './lib/blacklist.mjs'
 import { suggestFourLines, writeFourLines, readFourLinesRaw } from './lib/four-lines-gen.mjs'
 import { auditVolumes, summarizeVolumes } from './lib/volume-lines.mjs'
-// 3.54.0 记忆体系整体移除：和 index.yml 的章概要重复，功能并入索引
 import { preflightChapters, summarizePreflight } from './lib/preflight.mjs'
 import { detectRepeatedImagery, rhythmCurve, detectCharacterAbsence, summarizeCross } from './lib/cross-chapter.mjs'
 import { classifyCharacters, filterForGraph, summarizeCast } from './lib/cast-filter.mjs'
 import { scanBooks, markRegistered, summarizeScan } from './lib/book-scan.mjs'
 import { runWithNovelDir, rememberCurrentBook } from './lib/panel-core.mjs'
-import { beginLogin, finishLogin, parsePastedCookie, readLoginSession, findChrome } from './lib/fanqie-login.mjs'
+import { abortLogin, beginLogin, finishLogin, parsePastedCookie, readLoginSession, findChrome } from './lib/fanqie-login.mjs'
 import { checkLogin, saveAuth, loadAuth, publishChapter as fanqiePublish, readLedger, markPublished } from './lib/fanqie-publish.mjs'
-import { bibleUsage, touchBible, summarizeChapter } from './lib/living-bible.mjs'
+import { bibleUsage, touchBible } from './lib/living-bible.mjs'
 import { scanAttributeConflicts, scanTimelineConflicts } from './lib/consistency-core.mjs'
 import { complianceScan, complianceScanChapter } from './lib/compliance-core.mjs'
 import { scanRadar } from './lib/trend-radar.mjs'
@@ -174,6 +173,16 @@ import { cacheStats, clearCache as clearReadCache } from './lib/read-cache.mjs'
 import { resultCacheStats } from './lib/result-cache.mjs'
 // 功能：台账防污染（check 的代码检查点）。
 import { ledgerGuardProblems } from './lib/ledger-check.mjs'
+// 功能：六节拍完整性（beat_mode: six 时并入 check）。
+import { sixBeatProblems } from './lib/sixbeat-check.mjs'
+import { moveToTrash } from './lib/trash-core.mjs'
+// 3.59.x N4/N11/N2/N1：断点续写 / 口头禅落实 / 角色状态截至本章与变化链 / 设定按需注入。
+import { detectResumePoint, renderResume } from './lib/resume-core.mjs'
+import { catchphraseAudit, summarizeCatchphrase } from './lib/catchphrase.mjs'
+import { asOf, history, renderAsOf } from './lib/character-state-time.mjs'
+import { relevantSetting } from './lib/lorebook.mjs'
+// 3.59.x：体检每一项问题「让 AI 重写」——定位、定点指令、带回滚的受控回写。
+import { buildRewritePrompt, chapterShapeOk, checkRewriteSize, diffSummary, isolate, locateHints, resolveTarget, spliceRewrite } from './lib/ai-rewrite-core.mjs'
 // 功能：上下文压缩（交接卡控长）。
 import { compressText } from './lib/context-compress.mjs'
 // 体验：配置备份/还原 + 路由清单（工具描述与参数说明）。
@@ -1309,6 +1318,35 @@ function readBody(req, res) {
 
 let shapeWarned = 0
 
+/** 3.59.x F8：主面板（lib/client.js）加载心跳，最近 20 条（进程内）。 */
+const CLIENT_HEARTBEATS = []
+function rememberHeartbeat(body) {
+  if (body === null || typeof body !== 'object') return
+  CLIENT_HEARTBEATS.push({ at: new Date().toISOString(), stage: String(body.stage ?? ''), href: String(body.href ?? '').slice(0, 200), ua: String(body.ua ?? '').slice(0, 200), hasLoader: body.hasLoader ?? null, hasBoot: body.hasBoot ?? null, ...Object.fromEntries(Object.entries(body).filter(([k]) => !['stage', 'href', 'ua', 'hasLoader', 'hasBoot', 'at'].includes(k) && typeof body[k] !== 'object')) })
+  while (CLIENT_HEARTBEATS.length > 20) CLIENT_HEARTBEATS.shift()
+}
+function clientDiag() {
+  const last = CLIENT_HEARTBEATS.length > 0 ? CLIENT_HEARTBEATS[CLIENT_HEARTBEATS.length - 1] : null
+  const stages = new Set(CLIENT_HEARTBEATS.map((h) => h.stage))
+  return {
+    ok: true,
+    loaded: CLIENT_HEARTBEATS.length > 0,
+    reachedScript: stages.has('script'),
+    reachedApply: stages.has('apply'),
+    last,
+    recent: CLIENT_HEARTBEATS.slice().reverse(),
+    hint: CLIENT_HEARTBEATS.length === 0
+      ? '还没有收到主面板心跳：要么这台设备没打开过 DSH Web 端，要么 client.js 根本没被浏览器加载（看 DSH 调试面板里 /plugins/dsh-xiaoyu-novel/client.js 的请求是否 404）'
+      : !stages.has('apply') ? '脚本加载了但插件 apply 没跑完：多半是宿主 inject 的依赖（react / sidebar-right）在加载期缺失，看调试面板的插件启动日志'
+        : '主面板已 apply；看 last.entry 判断入口挂在哪（sidebar-panel 为侧栏面板，footer+overlay 为底部入口加浮层）',
+  }
+}
+
+/** 3.59.x F4：覆写保存是否强制 base_hash（路由层用；内部调用方不传 strictHash）。 */
+function strictHash() {
+  return process.env.XIAOYU_BASE_HASH !== 'off'
+}
+
 function json(res, status, payload) {
   // 【OPTIMIZE】输出：响应形状自检——契约是 { ok: boolean[, error: string] }；不符只 warn
   // （前 20 次），绝不改写或拦回包，方便程序化消费时排查格式漂移。
@@ -1710,6 +1748,9 @@ function ledgerAndComplianceProblems(novelDir) {
     if (lib !== null && lib !== undefined && typeof lib.parse === 'function') yamlParse = (t) => lib.parse(t)
   } catch { yamlParse = null }
   try { out.push(...ledgerGuardProblems(novelDir, { yamlParse })) } catch { /* 账本校验失败不影响体检主体 */ }
+  try { out.push(...sixBeatProblems(novelDir)) } catch { /* 六节拍检查失败不影响体检主体 */ }
+  // 3.59.x N11：口头禅落实（最近 5 次出场都没说才报 warn）。
+  try { out.push(...catchphraseAudit(novelDir).problems) } catch { /* 不影响体检主体 */ }
   try {
     for (const c of complianceScan(novelDir).chapters) {
       const words = [...new Set(c.hits.filter((h) => h.level === 'error').map((h) => h.word))]
@@ -2654,6 +2695,12 @@ export async function registerCreatorRoutes(ctx) {
           const chrome = findChrome()
           json(res, 200, { ok: true, session: sess, chrome: chrome || null, canAuto: !!chrome })
           return
+        if (route === 'fanqie-login-abort' && req.method === 'POST') {
+          // 3.59.x F5：放弃登录——关掉为登录拉起的浏览器与调试端口，清会话文件。
+          const out = await abortLogin(resolveDshHome())
+          json(res, out.ok ? 200 : 500, { ok: out.ok, aborted: out.aborted, browserClosed: out.browserClosed, ...(out.error ? { error: out.error } : {}) })
+          return
+        }
         }
 
         if (route === 'portable-export' && req.method === 'GET') {
@@ -2870,13 +2917,8 @@ export async function registerCreatorRoutes(ctx) {
             try {
               const pub = await fanqiePublish(a, { bookId, title, content: contentHtml })
               markPublished(novelDir, stem, { title, bookId, itemId: pub.itemId, no })
-              // 3.45.0 发布成功即自动补这一章的记忆（之前要手动点，长篇根本补不全）
-              try {
-                const memDir = path.join(novelDir, 'memory')
-                mkdirSync(memDir, { recursive: true })
-                const sum = summarizeChapter(bodyText)
-                if (sum.ok) writeFileSync(path.join(memDir, stem + '.yml'), sum.summary, 'utf8')
-              } catch { /* 记忆补失败不影响发布结果 */ }
+              // 3.59.x F3：发布后不再往 memory/ 写章记忆——3.54.0 起记忆体系并入 index.yml 的
+              // 章概要（由定稿维护时重建索引），旧的 memory/ 目录不再产生新文件。
               results.push({ file, ok: true, title, itemId: pub.itemId, no })
             } catch (e) {
               results.push({ file, ok: false, title, error: String((e && e.message) || e) })
@@ -3593,7 +3635,7 @@ function styleRegisterGroup(register) {
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
           // base_hash = 面板表单载入时的 project.yml 指纹：外部改过 → 409 拒写
           // （人工改动保护）；旧客户端不带该字段 → undefined，跳过检查。
-          json(res, 200, mutateProject(novelDir, body.values, { baseHash: body.base_hash }))
+          json(res, 200, mutateProject(novelDir, body.values, { baseHash: body.base_hash, strictHash: strictHash() }))
           return
         }
 
@@ -3603,7 +3645,7 @@ function styleRegisterGroup(register) {
           // 拒写（人工改动保护，与 project-save 同口径）；text 非 string 422。
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
-          json(res, 200, saveStyleText(novelDir, body.text, { baseHash: body.base_hash }))
+          json(res, 200, saveStyleText(novelDir, body.text, { baseHash: body.base_hash, strictHash: strictHash() }))
           return
         }
 
@@ -3620,7 +3662,7 @@ function styleRegisterGroup(register) {
             const cur = path.join(novelDir, 'chapters', path.basename(String(body.file || '')))
             if (existsSync(cur)) snapshotChapter(novelDir, body.file, readFileSync(cur, 'utf8'))
           } catch { /* 快照失败不影响主流程 */ }
-          const saved = mutateChapterBody(novelDir, body.file, body.body, { baseHash: body.base_hash, title: body.title })
+          const saved = mutateChapterBody(novelDir, body.file, body.body, { baseHash: body.base_hash, title: body.title, strictHash: strictHash() })
           // 记账提示（0.15.0）：本章在 memories / timeline / clue-board 里有没有
           // 对应条目。只读三本账（带 mtime 缓存），失败不影响保存结果——记账
           // 是纪律不是保存的前置条件。
@@ -3646,7 +3688,7 @@ function styleRegisterGroup(register) {
           // 检测同上；stem 不合 vXX-cXXX 规范 422。
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
-          json(res, 200, mutateOutlineBody(novelDir, body.file, body.body, { baseHash: body.base_hash }))
+          json(res, 200, mutateOutlineBody(novelDir, body.file, body.body, { baseHash: body.base_hash, strictHash: strictHash() }))
           return
         }
 
@@ -3664,7 +3706,7 @@ function styleRegisterGroup(register) {
           // base_hash 过期 409（人工改动保护，与 project-save 同口径文案）。
           const body = await readBody(req, res)
           const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
-          json(res, 200, saveManagedFile(novelDir, body.rel, body.text, { baseHash: body.base_hash }))
+          json(res, 200, saveManagedFile(novelDir, body.rel, body.text, { baseHash: body.base_hash, strictHash: strictHash() }))
           return
         }
 
@@ -3941,6 +3983,11 @@ function styleRegisterGroup(register) {
             snapshot: (targetRel, text) => {
               const m = /^chapters\/([^/]+\.md)$/.exec(targetRel)
               if (m) snapshotChapter(novelDir, m[1], text)
+              // 3.59.x F4：账本 / 设定等其他文件回滚前也留一份——进书的文件回收站（.trash/），
+              // 面板「回收站」可恢复；原先只给章节留快照，回滚账本时现值被静默覆盖。
+              else if (typeof targetRel === 'string' && typeof text === 'string') {
+                try { moveToTrash(novelDir, targetRel, path.join(novelDir, targetRel)) } catch { /* 留不了快照不拦回滚 */ }
+              }
             },
           })
           if (result.ok) invalidateAllCaches()
@@ -3955,6 +4002,15 @@ function styleRegisterGroup(register) {
           const model = buildHandoff(novelDir, url.searchParams.get("file"))
           // 【OPTIMIZE】功能：上下文压缩——交接卡超长（默认 12000 字）按节压缩并保留各节
           // 开头，防长篇连载把写手上下文撑爆；XIAOYU_COMPRESS=0 关闭。未超长原样返回。
+          // 3.59.x N2：交接卡带上「角色状态截至上一章」与「相关设定」，写手一张卡看全。
+          try {
+            const states = readCharStates(novelDir)
+            const view = asOf(states, String((model && model.chapter) || url.searchParams.get('file') || ''))
+            if (view.characters.length > 0) model.stateAsOf = { characters: view.characters, markdown: renderAsOf(view) }
+            const fileArg = url.searchParams.get('file')
+            const picked = relevantSetting(novelDir, { texts: [String(fileArg || ''), JSON.stringify(model).slice(0, 4000)], budgetChars: 3000 })
+            if (picked.ok && picked.picked.length > 0) model.setting = picked.picked.map((p) => ({ slug: p.slug, name: p.name, kind: p.kind, reason: p.reason }))
+          } catch { /* 附加信息失败不影响交接卡主体 */ }
           let card = renderHandoff(model)
           if (process.env.XIAOYU_COMPRESS !== '0') {
             try { card = compressText(card, { maxChars: 12000, mode: 'outline' }) } catch { /* 压缩失败用原文 */ }
@@ -4179,6 +4235,129 @@ function styleRegisterGroup(register) {
             backups: out.backups,
             ...(good ? { hint: out.written.length > 0 ? 'DSH home 层文件下次启动生效；刷新面板查看各书配置' : '' } : { error: '没有任何文件被还原（见 skipped 原因）', code: 'RESTORE_NOOP', status: 422, retryable: false }),
           })
+          return
+        }
+
+        if (route === 'ai-rewrite-plan' && req.method === 'POST') {
+          // 3.59.x：把体检里的一条问题变成「可以交给 AI 的定点重写指令」。
+          // 只读：定位目标文件与片段，产出一段只解决这一条的 prompt；不写盘。
+          const body = await readBody(req, res)
+          const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
+          const problem = body.problem !== null && typeof body.problem === 'object' ? body.problem : null
+          if (problem === null || typeof problem.message !== 'string') {
+            json(res, 422, { ok: false, error: '缺少 problem（把体检里那一项原样传进来）', code: 'BAD_PROBLEM', status: 422, retryable: false })
+            return
+          }
+          const rel = String(problem.file ?? '').replace(/\\/g, '/')
+          const abs = resolveTarget(novelDir, rel)
+          if (abs === null) {
+            json(res, 422, { ok: false, error: '这条问题没有可直接改写的目标文件（' + rel + '）：先生成可定位的问题，或手动处理', code: 'NO_TARGET', status: 422, retryable: false, hint: '只支持书内章节 / 章纲 / 设定 / 账本 / 风格文件' })
+            return
+          }
+          if (!existsSync(abs)) {
+            json(res, 404, { ok: false, error: '目标文件不存在：' + rel, code: 'NOT_FOUND', status: 404, retryable: false })
+            return
+          }
+          const text = readFileSync(abs, 'utf8')
+          const hints = locateHints(problem.message)
+          const seg = isolate(text, hints)
+          json(res, 200, {
+            ok: true,
+            rel,
+            base_hash: createHash('sha256').update(text).digest('hex'),
+            start: seg.start,
+            snippet: seg.snippet,
+            kind: seg.kind,
+            line: hints.line,
+            prompt: buildRewritePrompt(problem, { rel, snippet: seg.snippet, line: hints.line }),
+            hint: '把 prompt 交给小鱼；拿到改写稿后调 ai-rewrite-apply 回写（原文在读取后被改过会被拒绝）',
+          })
+          return
+        }
+
+        if (route === 'ai-rewrite-apply' && req.method === 'POST') {
+          // 3.59.x：受控回写——原文指纹必须等于读取时那一份；片段位置逐字一致；
+          // 长度护栏；章节必须保住 frontmatter；写前把旧文进文件回收站（可恢复）。
+          const body = await readBody(req, res)
+          const novelDir = resolveNovelRoot(body.path, ctx.workspaceRegistry)
+          const rel = String(body.rel ?? '').replace(/\\/g, '/')
+          const abs = resolveTarget(novelDir, rel)
+          if (abs === null) { json(res, 403, { ok: false, error: '不接受这个路径：' + rel, code: 'BAD_TARGET', status: 403, retryable: false }); return }
+          if (!existsSync(abs)) { json(res, 404, { ok: false, error: '目标文件不存在：' + rel, code: 'NOT_FOUND', status: 404, retryable: false }); return }
+          const current = readFileSync(abs, 'utf8')
+          const baseHash = String(body.base_hash ?? '').toLowerCase()
+          if (baseHash !== createHash('sha256').update(current).digest('hex')) {
+            json(res, 409, { ok: false, error: '文件在读取后被改过（指纹不一致），已拒绝回写：' + rel, code: 'BASE_HASH_STALE', status: 409, retryable: false, hint: '重新点「让 AI 重写」拿新的片段与指纹' })
+            return
+          }
+          const spliced = spliceRewrite(current, Number(body.start), String(body.snippet ?? ''), String(body.rewritten ?? ''))
+          if (!spliced.ok) { json(res, 409, { ok: false, error: spliced.reason, code: 'POSITION_DRIFT', status: 409, retryable: false }); return }
+          const size = checkRewriteSize(String(body.snippet ?? ''), String(body.rewritten ?? ''))
+          if (!size.ok) { json(res, 422, { ok: false, error: size.reason, code: 'REWRITE_TOO_LONG', status: 422, retryable: false }); return }
+          if (/\.md$/i.test(rel) && /^(chapters|outlines)\//.test(rel)) {
+            const shape = chapterShapeOk(spliced.text)
+            if (!shape.ok) { json(res, 422, { ok: false, error: shape.reason, code: 'SHAPE_BROKEN', status: 422, retryable: false }); return }
+          }
+          try { moveToTrash(novelDir, rel, abs) } catch { /* 进不了回收站不拦，下面还有历史快照 */ }
+          if (/^chapters\//.test(rel)) { try { snapshotChapter(novelDir, rel.slice('chapters/'.length), current) } catch { /* 同上 */ } }
+          const diff = diffSummary(current, spliced.text)
+          writeFileSync(abs, spliced.text, 'utf8')
+          invalidateAllCaches()
+          json(res, 200, {
+            ok: true,
+            rel,
+            hash: createHash('sha256').update(spliced.text).digest('hex'),
+            diff,
+            hint: '已回写；旧版在该书的文件回收站（面板「回收站」可恢复）。建议重跑一次体检确认这条问题消失。',
+          })
+          return
+        }
+
+        if (route === 'resume' && req.method === 'GET') {
+          // 3.59.x N4：断点续写——长会话中断后，一键找出「下一件该做的事」。
+          const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
+          const result = detectResumePoint(novelDir)
+          json(res, 200, { ok: result.ok !== false, ...result, text: renderResume(result) })
+          return
+        }
+
+        if (route === 'character-state-view' && req.method === 'GET') {
+          // 3.59.x N2：截至某章的角色属性视图；history=1 另外给属性变化链。
+          const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
+          const at = url.searchParams.get('chapter') || ''
+          const states = readCharStates(novelDir)
+          const view = asOf(states, at)
+          json(res, 200, { ok: true, asOf: view.asOf, characters: view.characters, markdown: renderAsOf(view), ...(url.searchParams.get('history') === '1' ? { history: history(states) } : {}) })
+          return
+        }
+
+        if (route === 'catchphrase' && req.method === 'GET') {
+          // 3.59.x N11：口头禅落实体检（只读）。
+          const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
+          const audit = catchphraseAudit(novelDir)
+          json(res, 200, { ok: true, ...audit, summary: summarizeCatchphrase(audit) })
+          return
+        }
+
+        if (route === 'lore-preview' && req.method === 'GET') {
+          // 3.59.x N1：设定按需注入预览——给一段章纲/前情文本，看会挑中哪些设定条目。
+          const novelDir = resolveNovelRoot(url.searchParams.get('path'), ctx.workspaceRegistry)
+          const texts = [url.searchParams.get('text') || '', url.searchParams.get('chapter') || '']
+          const picked = relevantSetting(novelDir, { texts, budgetChars: Math.min(20000, Math.max(500, Number(url.searchParams.get('budget')) || 4000)) })
+          json(res, 200, { ok: true, ...picked })
+          return
+        }
+
+        if (route === 'client-heartbeat' && req.method === 'POST') {
+          // 3.59.x F8：主面板加载心跳（lib/client.js 上报；不依赖工作区参数）。
+          const body = await readBody(req, res)
+          rememberHeartbeat(body)
+          json(res, 200, { ok: true })
+          return
+        }
+
+        if (route === 'client-diag' && req.method === 'GET') {
+          json(res, 200, clientDiag())
           return
         }
 
